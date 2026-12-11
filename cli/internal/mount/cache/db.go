@@ -533,14 +533,14 @@ func (d *DB) EnqueueWriteback(inodeID int64, action, remotePath, extraJSON strin
 	}
 	if action != "rename" {
 		if _, err := d.db.Exec(
-			"DELETE FROM writeback_queue WHERE inode_id = ? AND action = ? AND status = 'pending'",
+			"DELETE FROM writeback_queue WHERE inode_id = ? AND action = ? AND status IN ('pending', 'held')",
 			inodeID, action); err != nil {
 			return err
 		}
 	}
 	if action == "upload" {
 		if _, err := d.db.Exec(
-			"DELETE FROM writeback_queue WHERE action = 'delete' AND status = 'pending' AND extra_json != ? AND (inode_id = ? OR remote_path = ?)",
+			"DELETE FROM writeback_queue WHERE action = 'delete' AND status IN ('pending', 'held') AND extra_json != ? AND (inode_id = ? OR remote_path = ?)",
 			folderDeleteExtra, inodeID, remotePath); err != nil {
 			return err
 		}
@@ -618,7 +618,7 @@ func (d *DB) HasActiveWriteback(inodeID int64, action string) (bool, error) {
 	var n int
 	err := d.db.QueryRow(
 		`SELECT COUNT(*) FROM writeback_queue
-		 WHERE inode_id = ? AND action = ? AND status IN ('pending', 'in_progress')`,
+		 WHERE inode_id = ? AND action = ? AND status IN ('pending', 'in_progress', 'held')`,
 		inodeID, action).Scan(&n)
 	return n > 0, err
 }
@@ -680,6 +680,24 @@ func (d *DB) PendingWritebackCount() (int, error) {
 	return count, err
 }
 
+func (d *DB) PendingDeletes() ([]*WritebackEntry, error) {
+	rows, err := d.db.Query(`SELECT id, inode_id, action, remote_path, extra_json, enqueued_at, attempts, last_error, status
+		FROM writeback_queue WHERE action = 'delete' AND status IN ('pending', 'in_progress', 'held') ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []*WritebackEntry
+	for rows.Next() {
+		var e WritebackEntry
+		if err := rows.Scan(&e.ID, &e.InodeID, &e.Action, &e.RemotePath, &e.ExtraJSON, &e.EnqueuedAt, &e.Attempts, &e.LastError, &e.Status); err != nil {
+			return nil, err
+		}
+		entries = append(entries, &e)
+	}
+	return entries, rows.Err()
+}
+
 func (d *DB) FailedWritebackCount() (int, error) {
 	var count int
 	err := d.db.QueryRow("SELECT COUNT(*) FROM writeback_queue WHERE status = 'failed'").Scan(&count)
@@ -694,6 +712,131 @@ func (d *DB) FailedDownloadCount() (int, error) {
 		"SELECT COUNT(*) FROM sync_failures WHERE kind = ? AND (permanent = 1 OR attempts >= ?)",
 		FailureDownload, StalledDownloadAttempts).Scan(&count)
 	return count, err
+}
+
+func (d *DB) ClaimedUploadBytes() (int64, error) {
+	var size int64
+	err := d.db.QueryRow(`SELECT COALESCE(SUM(i.size), 0)
+		FROM writeback_queue q JOIN inodes i ON i.id = q.inode_id
+		WHERE q.status = 'in_progress' AND q.action = 'upload'`).Scan(&size)
+	return size, err
+}
+
+type DownloadFact struct {
+	Dirty        bool
+	DeleteQueued bool
+	Permanent    bool
+	Baseline     string
+	SyncedEtag   string
+}
+
+func (d *DB) DownloadFacts(ids []int64) (map[int64]DownloadFact, error) {
+	facts := map[int64]DownloadFact{}
+	if len(ids) == 0 {
+		return facts, nil
+	}
+	list, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.db.Query(`SELECT id, dirty, COALESCE(NULLIF(local_hash, ''), download_baseline_hash), local_remote_etag
+		FROM inodes WHERE id IN (SELECT value FROM json_each(?)) AND (dirty = 1 OR local_remote_etag != '')`, string(list))
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id int64
+		var f DownloadFact
+		if err := rows.Scan(&id, &f.Dirty, &f.Baseline, &f.SyncedEtag); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		facts[id] = f
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	mark := func(query string, set func(*DownloadFact), args ...any) error {
+		rows, err := d.db.Query(query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			f := facts[id]
+			set(&f)
+			facts[id] = f
+		}
+		return rows.Err()
+	}
+	if err := mark(`SELECT DISTINCT inode_id FROM writeback_queue
+		WHERE status IN ('pending', 'in_progress', 'held') AND action = 'delete'`,
+		func(f *DownloadFact) { f.DeleteQueued = true }); err != nil {
+		return nil, err
+	}
+	if err := mark(`SELECT inode_id FROM sync_failures WHERE kind = ? AND permanent = 1`,
+		func(f *DownloadFact) { f.Permanent = true }, FailureDownload); err != nil {
+		return nil, err
+	}
+	return facts, nil
+}
+
+func (d *DB) WaitingUploads(horizon int64) (int, int64, error) {
+	var count int
+	var size int64
+	err := d.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(i.size), 0)
+		FROM writeback_queue q JOIN inodes i ON i.id = q.inode_id
+		WHERE q.status = 'pending' AND q.enqueued_at <= ? AND q.action = 'upload' AND i.sync_status != 'conflict'`,
+		horizon).Scan(&count, &size)
+	return count, size, err
+}
+
+func (d *DB) IssueCounts() (int, int, error) {
+	rows, err := d.db.Query(`SELECT sync_status, COUNT(*) FROM inodes
+		WHERE sync_status != 'synced' AND sync_status IN ('conflict', 'rejected') GROUP BY sync_status`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	var conflicts, rejected int
+	for rows.Next() {
+		var status string
+		var n int
+		if err := rows.Scan(&status, &n); err != nil {
+			return 0, 0, err
+		}
+		if SyncStatus(status) == StatusConflict {
+			conflicts = n
+		} else {
+			rejected = n
+		}
+	}
+	return conflicts, rejected, rows.Err()
+}
+
+func (d *DB) ConflictHeldWriteback(horizon int64) (int, int, error) {
+	var held, inodes int
+	err := d.db.QueryRow(`SELECT COUNT(CASE WHEN status = 'pending' AND enqueued_at <= ? THEN 1 END), COUNT(DISTINCT inode_id)
+		FROM (SELECT status, enqueued_at, inode_id, action FROM writeback_queue
+		      WHERE status IN ('in_progress', 'pending') ORDER BY status, enqueued_at LIMIT ?)
+		WHERE action = 'upload' AND inode_id IN (SELECT id FROM inodes WHERE sync_status != 'synced' AND sync_status = 'conflict')`,
+		horizon, conflictScanLimit).Scan(&held, &inodes)
+	return held, inodes, err
+}
+
+const conflictScanLimit = 4096
+
+func (d *DB) Settled() (bool, error) {
+	var settled bool
+	err := d.db.QueryRow(`SELECT NOT EXISTS (SELECT 1 FROM writeback_queue)
+		AND NOT EXISTS (SELECT 1 FROM inodes WHERE sync_status != 'synced' AND sync_status IN ('conflict', 'failed'))
+		AND NOT EXISTS (SELECT 1 FROM sync_failures WHERE kind = ?)`, FailureDownload).Scan(&settled)
+	return settled, err
 }
 
 func (d *DB) DeleteWritebackByInode(inodeID int64) error {

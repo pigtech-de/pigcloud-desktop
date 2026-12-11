@@ -32,7 +32,9 @@ type SyncDaemon struct {
 	watcher    *syncer.Watcher
 	downloader *syncer.Downloader
 	reconciler *syncer.Reconciler
+	root       *syncer.SyncRoot
 	mapper     drivemap.Mapper
+	confirmed  chan struct{}
 
 	syncDir    string
 	mountPoint string
@@ -41,6 +43,7 @@ type SyncDaemon struct {
 	startedAt  time.Time
 	token      string
 	activity   *activityRing
+	batch      transferBatch
 	mountInfo  *mount.MountInfo
 
 	shutdownOnce sync.Once
@@ -86,6 +89,7 @@ func ServeSync(cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	root := syncer.OpenSyncRoot(syncDir, rt.cacheDB)
 
 	suppress := &sync.Map{}
 
@@ -99,11 +103,18 @@ func ServeSync(cfg *Config) error {
 	downloader := syncer.NewDownloader(syncDir, remotePath, rt.vfs, rt.client, rt.cacheDB, suppress)
 
 	downloader.SetStore(rt.store)
+	downloader.SetAuthPause(rt.writeback.AuthPause())
+	rt.client.OnAccepted(rt.writeback.AuthPause().Accepted)
+	rt.writeback.SetSyncRoot(root)
+	watcher.SetSyncRoot(root)
+	downloader.SetSyncRoot(root)
 
 	rt.poller.SetLocalDelete(downloader.RemoveLocal)
+	rt.poller.SetSyncChecks(syncer.SyncChecks{RootLost: root.Lost, LocalBusy: watcher.Busy, Awaiting: downloader.Awaiting})
 
 	reconciler := syncer.NewReconciler(syncDir, remotePath, rt.cacheDB, 0)
 	reconciler.SetStore(rt.store)
+	reconciler.SetSyncRoot(root)
 
 	mapper := drivemap.ForDirectory(syncDir, cfg.MountPoint)
 
@@ -117,6 +128,7 @@ func ServeSync(cfg *Config) error {
 		watcher:         watcher,
 		downloader:      downloader,
 		reconciler:      reconciler,
+		root:            root,
 		mapper:          mapper,
 		syncDir:         syncDir,
 		mountPoint:      cfg.MountPoint,
@@ -126,6 +138,7 @@ func ServeSync(cfg *Config) error {
 		activity:        &activityRing{},
 		shutdownCh:      make(chan struct{}),
 		initialSyncDone: make(chan struct{}),
+		confirmed:       make(chan struct{}, 1),
 	}
 	sd.wireActivity()
 
@@ -165,7 +178,7 @@ func ServeSync(cfg *Config) error {
 
 	sigCtx, sigStop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer sigStop()
-	syncCtx, syncCancel := context.WithTimeout(sigCtx, 30*time.Minute)
+	syncCtx, syncCancel := context.WithCancel(sigCtx)
 	defer syncCancel()
 	sd.initialSyncCancel = syncCancel
 
@@ -195,6 +208,7 @@ func ServeSync(cfg *Config) error {
 			mlog.Errorf("sync daemon: watcher start error (%s)", mlog.Cause(err))
 		}
 		reconciler.Start()
+		go sd.confirmPasses()
 	})
 
 	if !started {
@@ -214,6 +228,39 @@ func ServeSync(cfg *Config) error {
 }
 
 func (sd *SyncDaemon) acceptIPC(listener net.Listener) { acceptIPC(sd, listener) }
+
+func (sd *SyncDaemon) confirmPasses() {
+	defer mlog.RecoverPanic("confirm pass")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-sd.shutdownCh
+		cancel()
+	}()
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for {
+		if sd.root.ConfirmPassPending() && sd.root.Lost() == "" {
+			token, err := sd.watcher.ConfirmPass(ctx)
+			switch {
+			case ctx.Err() != nil || errors.Is(err, syncer.ErrWatcherStopped):
+				return
+			case err != nil:
+				mlog.Warnf("sync daemon: the confirm pass stopped early, deletes stay held until it completes (%s)", mlog.Cause(err))
+			default:
+				if err := sd.writeback.FinishConfirmPass(token); err != nil {
+					mlog.Errorf("sync daemon: ending the confirm pass failed, deletes stay held (%s)", mlog.Cause(err))
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-sd.confirmed:
+		case <-tick.C:
+		}
+	}
+}
 
 func (sd *SyncDaemon) handleConn(conn net.Conn) { handleIPCConn(sd, conn) }
 
@@ -242,6 +289,16 @@ func (sd *SyncDaemon) handleExtra(req mount.DaemonRequest, enc *json.Encoder) bo
 			enc.Encode(mount.DaemonResponse{OK: false, Error: err.Error()})
 		} else {
 			enc.Encode(mount.DaemonResponse{OK: true, Retried: n})
+		}
+	case "confirm":
+		if err := sd.root.Confirm(); err != nil {
+			enc.Encode(mount.DaemonResponse{OK: false, Error: err.Error()})
+		} else {
+			select {
+			case sd.confirmed <- struct{}{}:
+			default:
+			}
+			enc.Encode(mount.DaemonResponse{OK: true})
 		}
 	case "files":
 		sd.handleFiles(enc)
@@ -387,7 +444,107 @@ func (sd *SyncDaemon) handleStatus(enc *json.Encoder) {
 			resp.WatcherDegraded, resp.WatcherError = true, category
 		}
 	}
+	resp.RootLost = sd.root.Lost() != ""
+	resp.AuthRefused = sd.writeback.AuthPause().Held()
+	resp.HoldError = sd.writeback.HoldError()
+	sd.addStatusDetail(&resp, time.Now())
 	enc.Encode(resp)
+}
+
+const statusVersion = 1
+
+func (sd *SyncDaemon) addStatusDetail(resp *mount.DaemonResponse, now time.Time) {
+	entries, uploads := sd.writeback.InFlight()
+	q, err := readQueue(sd.cacheDB, now.Unix()+1, uploads > 0)
+	if err != nil {
+		return
+	}
+	downloads, downloadBytes := sd.poller.PendingDownloads()
+	resp.StatusVersion = statusVersion
+	resp.UploadsInFlight = entries
+	resp.UploadsWaiting = max(0, resp.PendingCount-resp.DeferredCount-q.conflictHeld)
+	resp.DownloadsPending = downloads
+	resp.DownloadsInFlight = sd.downloader.InFlight()
+	resp.Conflicts = q.conflicts
+	resp.ConflictsQueued = q.conflictsQueued
+	resp.Refused = q.rejected
+	resp.RemoteSkipped = sd.poller.Skipped()
+	resp.InitialSync = sd.initialSyncRunning()
+	resp.OfflineReason = sd.poller.OfflineReason()
+	if t := sd.poller.LastSynced(); !t.IsZero() {
+		resp.LastSyncedAt = t.Unix()
+	}
+	outstanding := uploads + q.waitingUploads + downloads
+	done := sd.batch.observe(outstanding, now)
+	if outstanding > 0 {
+		resp.BatchDone, resp.BatchTotal = done, done+outstanding
+		resp.BatchBytesLeft = q.claimedBytes + q.waitingBytes + downloadBytes
+	}
+}
+
+type queueState struct {
+	waitingUploads                           int
+	conflicts, conflictsQueued, conflictHeld int
+	rejected                                 int
+	claimedBytes, waitingBytes               int64
+}
+
+func readQueue(db *cache.DB, horizon int64, uploading bool) (queueState, error) {
+	var q queueState
+	var err error
+	if uploading {
+		if q.claimedBytes, err = db.ClaimedUploadBytes(); err != nil {
+			return q, err
+		}
+	}
+	if q.waitingUploads, q.waitingBytes, err = db.WaitingUploads(horizon); err != nil {
+		return q, err
+	}
+	if q.conflicts, q.rejected, err = db.IssueCounts(); err != nil {
+		return q, err
+	}
+	if q.conflicts > 0 {
+		if q.conflictHeld, q.conflictsQueued, err = db.ConflictHeldWriteback(horizon); err != nil {
+			return q, err
+		}
+	}
+	return q, nil
+}
+
+func (sd *SyncDaemon) initialSyncRunning() bool {
+	if sd.initialSyncDone == nil {
+		return false
+	}
+	select {
+	case <-sd.initialSyncDone:
+		return false
+	default:
+		return true
+	}
+}
+
+const batchObserveGap = time.Minute
+
+type transferBatch struct {
+	mu   sync.Mutex
+	done int
+	seen time.Time
+}
+
+func (b *transferBatch) completed() {
+	b.mu.Lock()
+	b.done++
+	b.mu.Unlock()
+}
+
+func (b *transferBatch) observe(outstanding int, now time.Time) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if outstanding == 0 || now.Sub(b.seen) > batchObserveGap {
+		b.done = 0
+	}
+	b.seen = now
+	return b.done
 }
 
 func (sd *SyncDaemon) wireActivity() {
@@ -403,6 +560,12 @@ func (sd *SyncDaemon) wireActivity() {
 			Timestamp: time.Now().Unix(),
 			Error:     msg,
 		})
+		if err == nil && (direction == "upload" || direction == "download") {
+			if direction == "download" {
+				sd.poller.NoteDownloaded(path)
+			}
+			sd.batch.completed()
+		}
 	}
 	sd.writeback.SetActivityCallback(record)
 	sd.downloader.SetActivityCallback(record)

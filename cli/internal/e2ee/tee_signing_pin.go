@@ -16,7 +16,6 @@ import (
 
 	"pigcloud/internal/api"
 	"pigcloud/internal/crypto"
-	"pigcloud/internal/output"
 )
 
 const teeSigningPinVersion = 1
@@ -257,7 +256,7 @@ func (s *Session) RepinTeeSigningPk(offer *TeeAttestationOffer) error {
 	}
 	rec := f.Owners[owner]
 	keySame := rec.Ed == offer.Ed25519 && rec.Ml == offer.Mldsa
-	postureSame := rec.Posture != nil && *rec.Posture == offer.posture
+	postureSame := rec.Posture == nil || *rec.Posture == offer.posture
 	if keySame && postureSame {
 		teeSigningFileMu.Unlock()
 		return errors.New("that attestation is already the pinned one")
@@ -279,21 +278,15 @@ func (s *Session) RepinTeeSigningPk(offer *TeeAttestationOffer) error {
 	_ = teeSigningPins.store(f)
 	teeSigningFileMu.Unlock()
 
-	s.forgetTeeAttestationMemos()
+	forgetTeeAttestationMemo()
 	return nil
 }
 
-func (s *Session) forgetTeeAttestationMemos() {
+func forgetTeeAttestationMemo() {
 	teeSigningAttMu.Lock()
 	teeSigningAtt = nil
 	teeSigningAttNextTry = time.Time{}
 	teeSigningAttMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.teeEnclaveKeySet = nil
-	s.teeEnclaveKeyRefusal = nil
-	s.teeKeysEpoch++
-	s.teeKeysFetch = nil
 }
 
 func ForgetRetiredTeeSigningPk(fingerprint string) bool {
@@ -364,75 +357,8 @@ func pinnedTeeAttestationPosture() (*teeAttestationPosture, error) {
 	return rec.Posture, nil
 }
 
-func recordTeeAttestationPosture(p teeAttestationPosture) {
-	path := teeSigningPins.path()
-	owner := signingPinOwner()
-	if path == "" || owner == "" || p.Mode == "" {
-		return
-	}
-	teeSigningFileMu.Lock()
-	defer teeSigningFileMu.Unlock()
-	f, err := loadTeeSigningPkFile()
-	if err != nil {
-		return
-	}
-	rec := f.Owners[owner]
-	rec.Posture = &p
-	f.Owners[owner] = rec
-	_ = teeSigningPins.store(f)
-}
-
 type servedAttestation struct {
 	SealingPk, SealingPkKyber string
-}
-
-func teeRepinSidecarNote(path string) string {
-	return "deleting " + path + " instead accepts the next one offered, which is also what an attacker needs, and drops every retired signing key with it"
-}
-
-func checkTeeAttestationPosture(att servedAttestation) (func(), error) {
-	path := teeSigningPins.path()
-	offered, err := postureFor(att)
-	if err != nil {
-		return nil, err
-	}
-	commit := func() { recordTeeAttestationPosture(offered) }
-	pinned, err := pinnedTeeAttestationPosture()
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case pinned == nil:
-		return commit, nil
-	case pinned.Mode == "epid":
-		return nil, fmt.Errorf("tee_attestation_downgraded: this account pinned the scanner under the retired attestation mode epid, and the server now offers an unattested key. `pc te repin` shows both postures and moves the pin; %s", teeRepinSidecarNote(path))
-	case offered.SealingPk != pinned.SealingPk:
-		return nil, errTeeEnclavePkChanged()
-	case pinned.SealingPkKyber == "":
-		return func() {
-			commit()
-			teeNotice("the scanner's post-quantum (ML-KEM) sealing key was pinned on this contact because this account's pin predates it; run `pc te repin` from a trusted network to re-establish it")
-		}, nil
-	case offered.SealingPkKyber != pinned.SealingPkKyber:
-		return nil, errTeeEnclavePkChanged()
-	default:
-		return func() {}, nil
-	}
-}
-
-var teeNotice = output.PrintWarning
-
-func errTeeEnclavePkChanged() error {
-	return fmt.Errorf("tee_enclave_pk_changed: the scanner sealing key differs from the one pinned for this account. If the scanner was deliberately rekeyed, `pc te repin` shows both keys and moves the pin; %s", teeRepinSidecarNote(teeSigningPins.path()))
-}
-
-func teeKeySetMatchesPin(set *crypto.PublicKeySet) bool {
-	pinned, err := pinnedTeeAttestationPosture()
-	if err != nil || set == nil || pinned == nil {
-		return false
-	}
-	return pinned.SealingPk == base64.StdEncoding.EncodeToString(set.X25519[:]) &&
-		pinned.SealingPkKyber == base64.StdEncoding.EncodeToString(set.Kyber)
 }
 
 var (

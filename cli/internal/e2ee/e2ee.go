@@ -12,22 +12,26 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"pigcloud/internal/api"
 	"pigcloud/internal/config"
 	"pigcloud/internal/crypto"
 	"pigcloud/internal/fsutil"
-	"pigcloud/internal/output"
 )
+
+var Warn func(message string)
+
+func warn(message string) {
+	if Warn != nil {
+		Warn(message)
+	}
+}
 
 type UploadArtifacts struct {
 	EncryptedPath    string
 	SealedKeyB64     string
 	EncMetaB64       string
-	TeeSealedKeyB64  string
 	PlaintextHmacHex string
-	TeeKeySet        *crypto.PublicKeySet
 }
 
 type UploadSignatures struct {
@@ -386,164 +390,6 @@ func (s *Session) hydrateSigningFromConfigWithPDK(cfg *config.Config, pdk []byte
 	s.signingPriv = priv
 }
 
-func (s *Session) TeeScannerDisabledByServer() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.teeScannerDisabledByServer
-}
-
-func (s *Session) TeeEnclaveKeyRefusal() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.teeEnclaveKeyRefusal
-}
-
-type teeKeysCall struct {
-	done  chan struct{}
-	epoch uint64
-	set   *crypto.PublicKeySet
-}
-
-const teeStaleRecheckGap = 30 * time.Second
-
-var errTeePinOwnerUnknown = errors.New("tee_pin_owner_unknown: no account key set is loaded, so the scanner key the server now offers cannot be checked against this account's pin; the upload was not resent and can be retried once the keys are available")
-
-func (s *Session) FetchTeeEnclaveKeySet(ctx context.Context) *crypto.PublicKeySet {
-	s.mu.Lock()
-	if cached := s.teeEnclaveKeySet; cached != nil {
-		s.mu.Unlock()
-		return cached
-	}
-	call, started := s.joinTeeKeysFetchLocked()
-	s.mu.Unlock()
-	if !started {
-		return call.wait(ctx)
-	}
-	return s.runTeeKeysFetch(ctx, call)
-}
-
-func (s *Session) joinTeeKeysFetchLocked() (call *teeKeysCall, started bool) {
-	if call := s.teeKeysFetch; call != nil {
-		return call, false
-	}
-	call = &teeKeysCall{done: make(chan struct{}), epoch: s.teeKeysEpoch}
-	s.teeKeysFetch = call
-	return call, true
-}
-
-func (s *Session) runTeeKeysFetch(ctx context.Context, call *teeKeysCall) *crypto.PublicKeySet {
-	set, disabled, answered, refusal := probeTeeEnclaveKeySet(ctx)
-
-	s.mu.Lock()
-	if s.teeKeysFetch == call {
-		s.teeKeysFetch = nil
-	}
-	if s.teeKeysEpoch == call.epoch {
-		s.teeEnclaveKeyRefusal = refusal
-		if answered {
-			s.teeScannerDisabledByServer = disabled
-		}
-		if set != nil {
-			s.teeEnclaveKeySet = set
-		}
-	} else {
-		set = nil
-	}
-	call.set = set
-	s.mu.Unlock()
-	close(call.done)
-	return set
-}
-
-func (c *teeKeysCall) wait(ctx context.Context) *crypto.PublicKeySet {
-	select {
-	case <-c.done:
-		return c.set
-	case <-ctx.Done():
-		return nil
-	}
-}
-
-func (s *Session) TeeSealWentStale(ctx context.Context, err error, sealedTo *crypto.PublicKeySet) (bool, error) {
-	if !api.MayBeStaleTeeSeal(err) {
-		return false, nil
-	}
-	s.mu.Lock()
-	if time.Since(s.teeStaleCheckedAt) < teeStaleRecheckGap {
-		current, call := s.teeEnclaveKeySet, s.teeKeysFetch
-		s.mu.Unlock()
-		if current == nil && call != nil {
-			current = call.wait(ctx)
-		}
-		return s.staleSealVerdict(current, sealedTo)
-	}
-	s.teeStaleCheckedAt = time.Now()
-	s.teeEnclaveKeySet = nil
-	call, started := s.joinTeeKeysFetchLocked()
-	s.mu.Unlock()
-
-	var fresh *crypto.PublicKeySet
-	if started {
-		fresh = s.runTeeKeysFetch(ctx, call)
-	} else {
-		fresh = call.wait(ctx)
-	}
-	return s.staleSealVerdict(fresh, sealedTo)
-}
-
-func (s *Session) staleSealVerdict(fresh, sealedTo *crypto.PublicKeySet) (bool, error) {
-	if fresh == nil {
-		return false, s.TeeEnclaveKeyRefusal()
-	}
-	if signingPinOwner() == "" {
-		return false, errTeePinOwnerUnknown
-	}
-	if !teeKeySetMatchesPin(fresh) {
-		return false, errTeeEnclavePkChanged()
-	}
-	return !sameTeeKeySet(fresh, sealedTo), nil
-}
-
-func sameTeeKeySet(a, b *crypto.PublicKeySet) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.X25519 == b.X25519 && bytes.Equal(a.Kyber, b.Kyber)
-}
-
-func probeTeeEnclaveKeySet(ctx context.Context) (set *crypto.PublicKeySet, disabled, answered bool, refusal error) {
-	client := api.NewClient()
-	resp, err := client.FetchTeeAttestation(ctx)
-	if err != nil || resp == nil || !resp.Success {
-		return nil, false, false, nil
-	}
-	answered = true
-	disabled = !resp.Enabled
-	if !resp.Available {
-		return nil, disabled, answered, nil
-	}
-	att := resp.Attestation
-	commit, err := checkTeeAttestationPosture(servedAttestation{
-		SealingPk:      att.EnclavePublicKey,
-		SealingPkKyber: att.EnclavePublicKeyKyber,
-	})
-	if err != nil {
-		return nil, disabled, answered, err
-	}
-	xBytes, err := base64.StdEncoding.DecodeString(att.EnclavePublicKey)
-	if err != nil || len(xBytes) != 32 {
-		return nil, disabled, answered, errors.New("tee_enclave_key_malformed: the server answered with an X25519 sealing key that is not 32 bytes")
-	}
-	kBytes, err := base64.StdEncoding.DecodeString(att.EnclavePublicKeyKyber)
-	if err != nil || len(kBytes) != crypto.KyberPublicKeySize {
-		return nil, disabled, answered, errors.New("tee_enclave_key_malformed: the server answered with an ML-KEM sealing key of the wrong size")
-	}
-	commit()
-	var x [32]byte
-	copy(x[:], xBytes)
-	return &crypto.PublicKeySet{X25519: x, Kyber: kBytes}, disabled, answered, nil
-}
-
 func (s *Session) ParentKey() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -774,7 +620,7 @@ func ResolveAndBaseName(resolvedPath string) (fullPath, baseName string) {
 	return
 }
 
-const NameUnavailable = output.NameUnavailable
+const NameUnavailable = "(encrypted)"
 
 func IsNameUnavailable(name string) bool {
 	return name == "" || name == NameUnavailable
@@ -940,25 +786,9 @@ func (s *Session) EncryptForUpload(ctx context.Context, localPath string) (*Uplo
 		return nil, fault("Failed to encode encryption metadata", err)
 	}
 
-	teeKeys := s.FetchTeeEnclaveKeySet(ctx)
-	if teeKeys == nil && !s.TeeScannerDisabledByServer() {
+	if err := ctx.Err(); err != nil {
 		os.Remove(tempPath)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if refusal := s.TeeEnclaveKeyRefusal(); refusal != nil {
-			return nil, fault(ErrScannerRefusedUpload.Message, refusal)
-		}
-		return nil, ErrScannerUnreachable
-	}
-	teeSealedB64 := ""
-	if teeKeys != nil {
-		teeSealed, err := crypto.SealDataKey(dataKey, teeKeys)
-		if err != nil {
-			os.Remove(tempPath)
-			return nil, fault("Failed to seal data key to the scanner", err)
-		}
-		teeSealedB64 = base64.StdEncoding.EncodeToString(teeSealed)
+		return nil, err
 	}
 
 	var hmacHex string
@@ -977,9 +807,7 @@ func (s *Session) EncryptForUpload(ctx context.Context, localPath string) (*Uplo
 		EncryptedPath:    tempPath,
 		SealedKeyB64:     base64.StdEncoding.EncodeToString(sealedKey),
 		EncMetaB64:       base64.StdEncoding.EncodeToString(metaJSON),
-		TeeSealedKeyB64:  teeSealedB64,
 		PlaintextHmacHex: hmacHex,
-		TeeKeySet:        teeKeys,
 	}, nil
 }
 
@@ -1018,7 +846,7 @@ func PropagateNameToShares(ctx context.Context, nodeIDHex, plaintextName string)
 		recipient, err := PinShareRecipientSealKey(ctx, r)
 		if err != nil {
 			if IsSealPinFailure(err) {
-				output.PrintError(err.Error())
+				warn(err.Error())
 			}
 			continue
 		}
@@ -1084,7 +912,7 @@ func (s *Session) PropagateSubtreeNamesAtPath(ctx context.Context, path string) 
 				pinned, err := PinShareRecipientSealKey(ctx, r)
 				if err != nil {
 					if IsSealPinFailure(err) {
-						output.PrintError(err.Error())
+						warn(err.Error())
 					}
 					continue
 				}

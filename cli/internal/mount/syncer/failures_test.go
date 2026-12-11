@@ -194,3 +194,54 @@ func TestClassifyUploadError(t *testing.T) {
 		}
 	}
 }
+
+func TestRefusedSignInPausesTransfersWithoutFailingRows(t *testing.T) {
+	syncDir := t.TempDir()
+	db, err := cache.Open(filepath.Join(syncDir, ".pigcloud"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	w := NewWritebackProcessor(vfs.New("", db, nil, nil, nil, nil, nil, nil, nil, nil), nil, db, nil, syncDir)
+	var ids []int64
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		writeFile(t, filepath.Join(syncDir, name), "x")
+		id, err := db.UpsertInode(&cache.Inode{RemotePath: name, DisplayName: name, Size: 1, Dirty: true, SyncStatus: cache.StatusPending})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.EnqueueWriteback(id, "upload", name, ""); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	calls := 0
+	refused := &api.RequestError{Kind: api.KindPermanent, StatusCode: 401, Err: errors.New("unauthorized")}
+	w.upload = func(context.Context, *cache.WritebackEntry) (uploadedContent, error) {
+		calls++
+		return uploadedContent{}, refused
+	}
+	w.FlushAll(time.Second)
+	w.FlushAll(time.Second)
+	if calls != 1 || !w.AuthPause().Held() {
+		t.Fatalf("a refused sign-in was re-sent %d times (held=%v), want one attempt and a pause", calls, w.AuthPause().Held())
+	}
+	if failed, _ := db.FailedWritebackCount(); failed != 0 {
+		t.Fatalf("a refused sign-in failed %d queued rows", failed)
+	}
+	for _, id := range ids {
+		inode, _ := db.GetInode(id)
+		if f, _ := db.GetSyncFailure(id, cache.FailureUpload); f != nil || inode.SyncStatus == cache.StatusFailed {
+			t.Fatalf("inode %d latched a failure for a refused sign-in: %+v %+v", id, f, inode)
+		}
+	}
+	w.upload = func(context.Context, *cache.WritebackEntry) (uploadedContent, error) {
+		calls++
+		return confirmedUploadContent(&api.Response{Success: true, Raw: []byte(`{"success":true,"etag":"` + digestOf("x") + `"}`)}, digestOf("x")), nil
+	}
+	w.auth.until = time.Now().Add(-time.Second)
+	w.FlushAll(time.Second)
+	if pending, _ := db.PendingWritebackCount(); pending != 0 || w.AuthPause().Held() || calls != 4 {
+		t.Fatalf("signing in again did not resume: pending=%d held=%v calls=%d", pending, w.AuthPause().Held(), calls)
+	}
+}

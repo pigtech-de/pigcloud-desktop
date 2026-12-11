@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,6 +44,7 @@ type Watcher struct {
 	evictor    *cache.Evictor
 	vfs        *vfs.VFS
 	suppress   *sync.Map
+	root       *SyncRoot
 
 	fsWatcher *fsnotify.Watcher
 
@@ -50,10 +52,15 @@ type Watcher struct {
 	pending  map[string]time.Time
 	wake     chan struct{}
 	vanished map[string]vanishedItem
+	inflight map[string]int
+	awaiting map[string]int
 
 	healthMu sync.Mutex
 	started  bool
 	watchErr string
+
+	holdMu sync.Mutex
+	holds  map[string][]int64
 
 	syncCh chan string
 	stopCh chan struct{}
@@ -78,6 +85,7 @@ func NewWatcher(syncDir, remotePath string, cacheDB *cache.DB, store *cache.Stor
 		evictor:    evictor,
 		vfs:        v,
 		suppress:   suppress,
+		root:       newSyncRoot(syncDir),
 		fsWatcher:  fsw,
 		pending:    make(map[string]time.Time),
 		wake:       make(chan struct{}, 1),
@@ -124,7 +132,23 @@ func (w *Watcher) syncWorker(ctx context.Context) {
 			return
 		case p := <-w.syncCh:
 			w.syncFile(p)
+			w.settle(p)
 		}
+	}
+}
+
+func (w *Watcher) settle(p string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	countDown(w.inflight, p)
+	countDown(w.awaiting, p)
+}
+
+func countDown(m map[string]int, p string) {
+	if n := m[p]; n > 1 {
+		m[p] = n - 1
+	} else {
+		delete(m, p)
 	}
 }
 
@@ -152,11 +176,21 @@ func (w *Watcher) Health() (started, ok bool, category string) {
 	return w.started, w.watchErr == "", w.watchErr
 }
 
+func (w *Watcher) Busy() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.pending) > 0 || len(w.inflight) > 0
+}
+
 func (w *Watcher) setWatchErr(category string) {
 	w.healthMu.Lock()
 	defer w.healthMu.Unlock()
 	w.watchErr = category
 }
+
+func (w *Watcher) SetSyncRoot(r *SyncRoot) { w.root = r }
+
+func (w *Watcher) rootLost() bool { return w.root.Lost() != "" }
 
 func (w *Watcher) addRecursive(dir string) {
 	failure := ""
@@ -219,9 +253,12 @@ func (w *Watcher) loop(ctx context.Context) {
 	}
 }
 
-func (w *Watcher) rescan(ctx context.Context) {
+func (w *Watcher) rescan(ctx context.Context) error {
 	w.setWatchErr("")
 	w.addRecursive(w.syncDir)
+	if w.rootLost() {
+		return errRootLost
+	}
 	filepath.WalkDir(w.syncDir, func(path string, entry os.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -252,10 +289,87 @@ func (w *Watcher) rescan(ctx context.Context) {
 		}
 		return nil
 	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	w.queueMissedDeletes(ctx, "")
+	if w.rootLost() {
+		return errRootLost
+	}
+	return nil
+}
+
+var (
+	errRootLost       = errors.New("the sync folder was lost during the pass")
+	ErrWatcherStopped = errors.New("the watcher stopped during the pass")
+)
+
+func (w *Watcher) ConfirmPass(ctx context.Context) (string, error) {
+	select {
+	case <-w.stopCh:
+		return "", ErrWatcherStopped
+	default:
+	}
+	token, err := w.root.confirmToken()
+	if err != nil {
+		return "", err
+	}
+	return token, w.confirmPass(ctx)
+}
+
+func (w *Watcher) confirmPass(ctx context.Context) error {
+	if err := w.rescan(ctx); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	var parked []string
+	for _, v := range w.vanished {
+		parked = append(parked, v.localPath)
+	}
+	w.mu.Unlock()
+	for _, p := range parked {
+		w.scheduleSync(p)
+	}
+	w.mu.Lock()
+	w.awaiting = map[string]int{}
+	for p := range w.pending {
+		w.awaiting[p]++
+	}
+	for p, n := range w.inflight {
+		w.awaiting[p] += n
+	}
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.awaiting = nil
+		w.mu.Unlock()
+	}()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if w.rootLost() {
+			return errRootLost
+		}
+		w.mu.Lock()
+		left := len(w.awaiting)
+		w.mu.Unlock()
+		if left == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-w.stopCh:
+			return ErrWatcherStopped
+		case <-tick.C:
+		}
+	}
 }
 
 func (w *Watcher) queueMissedDeletes(ctx context.Context, under string) {
+	if w.rootLost() {
+		return
+	}
 	inodes, err := w.cacheDB.InodesUnder(under)
 	if under == "" {
 		inodes, err = w.cacheDB.AllInodes()
@@ -287,13 +401,7 @@ func (w *Watcher) queueMissedDeletes(ctx context.Context, under string) {
 		targets[lp] = true
 	}
 	held := massDelete(w.cacheDB, len(candidateIDs))
-	if under == "" {
-		var heldIDs []int64
-		if held {
-			heldIDs = candidateIDs
-		}
-		w.cacheDB.SetMassDeleteHeld("watcher", heldIDs)
-	}
+	w.recordHold(under, held, candidateIDs)
 	if held {
 		mlog.Warnf("watcher: holding %d missing files instead of deleting them remotely", len(candidateIDs))
 		return
@@ -301,6 +409,39 @@ func (w *Watcher) queueMissedDeletes(ctx context.Context, under string) {
 	for target := range targets {
 		w.handleRemove(ctx, target)
 	}
+}
+
+func (w *Watcher) recordHold(under string, held bool, ids []int64) {
+	w.holdMu.Lock()
+	defer w.holdMu.Unlock()
+	if under == "" || w.holds == nil {
+		w.holds = map[string][]int64{}
+	}
+	delete(w.holds, under)
+	var all []int64
+	for key, list := range w.holds {
+		kept := slices.DeleteFunc(slices.Clone(list), w.settled)
+		if len(kept) == 0 {
+			delete(w.holds, key)
+			continue
+		}
+		w.holds[key] = kept
+		all = append(all, kept...)
+	}
+	if held {
+		w.holds[under] = slices.Clone(ids)
+		all = append(all, ids...)
+	}
+	w.cacheDB.SetMassDeleteHeld("watcher", all)
+}
+
+func (w *Watcher) settled(id int64) bool {
+	in, err := w.cacheDB.GetInode(id)
+	if err != nil || in == nil || !localDeleteEvidence(w.cacheDB, in, in.Etag) {
+		return true
+	}
+	active, _ := w.cacheDB.HasActiveWriteback(id, "delete")
+	return active
 }
 
 func (w *Watcher) toLocalPath(remotePath string) (string, bool) {
@@ -335,6 +476,9 @@ func (w *Watcher) handleEvent(ctx context.Context, event fsnotify.Event) {
 	}
 
 	if _, suppressed := w.suppress.Load(localPath); suppressed {
+		return
+	}
+	if w.rootLost() {
 		return
 	}
 
@@ -446,7 +590,7 @@ func (w *Watcher) handleWrite(_ context.Context, localPath string) {
 }
 
 func (w *Watcher) handleRemove(_ context.Context, localPath string) {
-	if !safeSyncPath(w.syncDir, localPath) {
+	if !safeSyncPath(w.syncDir, localPath) || w.rootLost() {
 		return
 	}
 	remotePath := w.toRemotePath(localPath)
@@ -465,7 +609,7 @@ func (w *Watcher) handleRemove(_ context.Context, localPath string) {
 		return
 	}
 
-	if w.parkForMove(existing, remotePath, localPath) {
+	if !w.root.ConfirmPassPending() && w.parkForMove(existing, remotePath, localPath) {
 		return
 	}
 	w.cacheDB.EnqueueWriteback(existing.ID, "delete", remotePath, "")
@@ -516,6 +660,10 @@ func (w *Watcher) takeDue(now time.Time) ([]string, time.Duration) {
 		if !at.After(now) {
 			due = append(due, p)
 			delete(w.pending, p)
+			if w.inflight == nil {
+				w.inflight = map[string]int{}
+			}
+			w.inflight[p]++
 		} else if d := at.Sub(now); d < wait {
 			wait = d
 		}
@@ -524,7 +672,7 @@ func (w *Watcher) takeDue(now time.Time) ([]string, time.Duration) {
 }
 
 func (w *Watcher) syncFile(localPath string) {
-	if !safeSyncPath(w.syncDir, localPath) {
+	if !safeSyncPath(w.syncDir, localPath) || w.rootLost() {
 		return
 	}
 	info, err := os.Stat(localPath)
@@ -532,7 +680,7 @@ func (w *Watcher) syncFile(localPath string) {
 		w.expireVanished(localPath)
 		return
 	}
-	if info.IsDir() {
+	if !info.Mode().IsRegular() {
 		return
 	}
 

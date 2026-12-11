@@ -69,14 +69,13 @@ func computePathTokenMaps(paths []string, exitFn func()) (string, string) {
 	return canonical, legacy
 }
 
-func handleE2EEUpload(localPath string, exitFn func()) (encryptedPath, sealedKeyB64, encMetaB64, teeSealedKeyB64, plaintextHmacHex string) {
+func handleE2EEUpload(localPath string, exitFn func()) (encryptedPath, sealedKeyB64, encMetaB64, plaintextHmacHex string) {
 	artifacts, err := EncryptForUpload(context.Background(), localPath)
 	if err != nil {
 		exitFn()
-		return "", "", "", "", ""
+		return "", "", "", ""
 	}
-	return artifacts.EncryptedPath, artifacts.SealedKeyB64, artifacts.EncMetaB64,
-		artifacts.TeeSealedKeyB64, artifacts.PlaintextHmacHex
+	return artifacts.EncryptedPath, artifacts.SealedKeyB64, artifacts.EncMetaB64, artifacts.PlaintextHmacHex
 }
 
 func signEncryptedFile(encryptedPath string, exitFn func()) (sigEdB64, sigMldsaB64, pkEdB64, pkMldsaB64 string) {

@@ -206,6 +206,88 @@ func TestEnrolmentGivesBackAKeyItCouldNotUse(t *testing.T) {
 	}
 }
 
+func TestEnrolmentStoresOnlyTheAccountTheServerConfirms(t *testing.T) {
+	materialB64 := backgroundMaterialB64(t)
+	payload, _ := base64.StdEncoding.DecodeString(materialB64)
+	material, err := crypto.ParseBackgroundKeyTransfer(payload)
+	if err != nil {
+		t.Fatalf("parse material: %v", err)
+	}
+	owner := accountOwner(material.Pub)
+
+	for _, tc := range []struct {
+		name, serverOwner string
+		ok                bool
+	}{
+		{"server names another account", "ffffffffffffffff", false},
+		{"server confirms the sealed account", owner, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", dir)
+			t.Setenv("APPDATA", dir)
+			var e *Enrolment
+			var mu sync.Mutex
+			var revoked []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Query().Get("action") {
+				case "device-authorize":
+					fmt.Fprint(w, `{"success":true,"device_code":"dc","user_code":"AAAA-BBBB","interval":1,"expires_in":60}`)
+				case "device-token":
+					recipient := &crypto.PublicKeySet{Kyber: e.ephPub[32:]}
+					copy(recipient.X25519[:], e.ephPub[:32])
+					sealed, err := crypto.HybridSeal(payload, recipient)
+					if err != nil {
+						t.Errorf("seal: %v", err)
+					}
+					fmt.Fprintf(w, `{"success":true,"api_key":"KEYID1.secret","key_identifier":"KEYID1","sealed_key":"%s","key_epoch":2}`, base64.StdEncoding.EncodeToString(sealed))
+				case "cli":
+					fmt.Fprintf(w, `{"success":true,"username":"alice","account_owner":"%s","key_epoch":2}`, tc.serverOwner)
+				case "account-revoke-cli-device":
+					mu.Lock()
+					revoked = append(revoked, "KEYID1")
+					mu.Unlock()
+					fmt.Fprint(w, `{"success":true}`)
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			cfg, _ := json.Marshal(enrolmentConfig{Endpoint: srv.URL + "/cloud/actions.php", ConfigDir: filepath.Join(dir, "pigcloud")})
+			e, err = NewEnrolment(string(cfg))
+			if err != nil {
+				t.Fatalf("NewEnrolment: %v", err)
+			}
+			t.Cleanup(func() {
+				e.Close()
+				config.SetConfigFile("")
+				config.SetSecretStore(nil)
+			})
+			if _, err := e.Request("phone"); err != nil {
+				t.Fatalf("Request: %v", err)
+			}
+			out, err := e.Await(30)
+			if err != nil {
+				t.Fatalf("Await: %v", err)
+			}
+			var result enrolmentResult
+			if err := json.Unmarshal([]byte(out), &result); err != nil {
+				t.Fatalf("parse %s: %v", out, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.ok && (!result.OK || result.Account != owner || result.Username != "alice" || len(revoked) != 0) {
+				t.Fatalf("a confirmed enrolment must carry the sealed account %q: %s, revoked %v", owner, out, revoked)
+			}
+			if !tc.ok && (result.OK || result.Account != "" || len(revoked) != 1) {
+				t.Fatalf("an account the server does not confirm was handed to the host: %s, revoked %v", out, revoked)
+			}
+		})
+	}
+}
+
 func TestEnrolmentAwaitBeforeRequestIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)

@@ -2,12 +2,15 @@ package mobile
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
 	"pigcloud/internal/api"
+	"pigcloud/internal/crypto"
 )
 
 const (
@@ -39,11 +42,20 @@ type wakeResult struct {
 }
 
 type wakeBody struct {
-	Success   bool   `json:"success"`
-	ErrorCode string `json:"errorCode"`
-	Ident     string `json:"identifier"`
-	Username  string `json:"username"`
-	KeyEpoch  *int64 `json:"key_epoch"`
+	Success      bool   `json:"success"`
+	ErrorCode    string `json:"errorCode"`
+	Ident        string `json:"identifier"`
+	Username     string `json:"username"`
+	AccountOwner string `json:"account_owner"`
+	KeyEpoch     *int64 `json:"key_epoch"`
+}
+
+func accountOwner(pub *crypto.PublicKeySet) string {
+	if pub == nil {
+		return ""
+	}
+	sum := sha256.Sum256(pub.X25519[:])
+	return hex.EncodeToString(sum[:])[:16]
 }
 
 func (s *Session) CheckKeys(requestJSON string) (out string, err error) {
@@ -54,10 +66,18 @@ func (s *Session) CheckKeys(requestJSON string) (out string, err error) {
 		return "", errors.New("parse wake request: " + err.Error())
 	}
 
+	s.mu.Lock()
+	pub, keyErr := s.keys.PublicKey()
+	s.mu.Unlock()
+	owner := ""
+	if keyErr == nil {
+		owner = accountOwner(pub)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), wakeTimeout)
 	defer cancel()
 	resp, callErr := api.NewClient().Execute(ctx, "wh", map[string]string{})
-	return encodeJSON(decideWake(req, resp, callErr, enrolmentOpen(), wakeNow()))
+	return encodeJSON(decideWake(req, owner, resp, callErr, enrolmentOpen(), wakeNow()))
 }
 
 func enrolmentOpen() bool {
@@ -66,7 +86,7 @@ func enrolmentOpen() bool {
 	return enrolLive != nil
 }
 
-func decideWake(req wakeRequest, resp *api.Response, callErr error, enrolOpen bool, now time.Time) wakeResult {
+func decideWake(req wakeRequest, owner string, resp *api.Response, callErr error, enrolOpen bool, now time.Time) wakeResult {
 	pause := func(reason string, retryAfter int) wakeResult {
 		return wakeResult{Outcome: WakePause, Reason: reason, KeyEpoch: req.KeyEpoch, RetryAfterSeconds: retryAfter}
 	}
@@ -114,16 +134,25 @@ func decideWake(req wakeRequest, resp *api.Response, callErr error, enrolOpen bo
 	if !bodyOK || !body.Success || body.Username == "" {
 		return pause("malformed", 0)
 	}
+	if body.KeyEpoch != nil && *body.KeyEpoch > req.KeyEpoch {
+		if enrolOpen {
+			return pause("enrolment_open", int(revocationConfirmDelay/time.Second))
+		}
+		return wakeResult{Outcome: WakeWipe, Reason: "key_rotated", KeyEpoch: *body.KeyEpoch}
+	}
+	if owner == "" || body.AccountOwner == "" {
+		return pause("account_mismatch", 0)
+	}
+	if body.AccountOwner != owner {
+		if enrolOpen {
+			return pause("enrolment_open", int(revocationConfirmDelay/time.Second))
+		}
+		return wakeResult{Outcome: WakeWipe, Reason: "account_changed", KeyEpoch: req.KeyEpoch}
+	}
 	if body.KeyEpoch == nil {
 		return wakeResult{Outcome: WakeContinue, Reason: "epoch_unknown", KeyEpoch: req.KeyEpoch}
 	}
 	serverEpoch := *body.KeyEpoch
-	if serverEpoch > req.KeyEpoch {
-		if enrolOpen {
-			return pause("enrolment_open", int(revocationConfirmDelay/time.Second))
-		}
-		return wakeResult{Outcome: WakeWipe, Reason: "key_rotated", KeyEpoch: serverEpoch}
-	}
 	if serverEpoch < req.KeyEpoch {
 		return pause("epoch_behind", 0)
 	}

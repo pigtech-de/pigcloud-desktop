@@ -33,6 +33,9 @@ func TestInitialSyncDoesNotAcceptUnindexedEqualSizeCollisionAsSynced(t *testing.
 	}
 	node := vfs.NewFileNode("notes.txt", "notes.txt", 5, remoteTime, nil)
 	node.ID = id
+	d.fetchFile = func(context.Context, string) ([]byte, *api.DownloadResult, error) {
+		return []byte("THEIR"), &api.DownloadResult{}, nil
+	}
 	var downloaded, skipped int64
 	var tasks sync.WaitGroup
 	if err := d.walkAndSync(context.Background(), node, &downloaded, &skipped, &tasks); err != nil {

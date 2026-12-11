@@ -116,12 +116,12 @@ func ExecuteCreate[T any](ctx context.Context, cmd string, options map[string]st
 func finishCommand[T any](resp *api.Response, err error, exitFn func()) (*api.Response, T) {
 	var zero T
 	if err != nil {
-		output.PrintError("Request failed: " + err.Error())
+		output.PrintErrorDetail("Request failed: "+err.Error(), errorDetail(resp, err))
 		exitFn()
 		return nil, zero
 	}
 	if !resp.Success {
-		output.PrintError(resp.Message)
+		output.PrintErrorDetail(resp.Message, errorDetail(resp, nil))
 		exitFn()
 		return nil, zero
 	}
@@ -134,6 +134,30 @@ func finishCommand[T any](resp *api.Response, err error, exitFn func()) (*api.Re
 	}
 
 	return resp, payload
+}
+
+func errorDetail(resp *api.Response, err error) output.ErrorDetail {
+	var detail output.ErrorDetail
+	if resp != nil {
+		detail.Code = resp.ErrorCode
+		detail.Class = resp.ErrorClass
+		detail.Status = resp.StatusCode
+		detail.MessageKey = resp.MessageKey
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Code != "" {
+			detail.Code = apiErr.Code
+		}
+		if apiErr.Class != "" {
+			detail.Class = apiErr.Class
+		}
+	}
+	var reqErr *api.RequestError
+	if errors.As(err, &reqErr) && reqErr.StatusCode != 0 {
+		detail.Status = reqErr.StatusCode
+	}
+	return detail
 }
 
 func PrintJSONOrContinue(jsonEnabled bool, v any) bool {
@@ -186,7 +210,7 @@ func confirm(prompt string, force, requireTTY bool) (bool, bool) {
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return !requireTTY, false
 	}
-	fmt.Printf("%s [y/N] ", prompt)
+	fmt.Fprintf(os.Stderr, "%s [y/N] ", prompt)
 	var response string
 	fmt.Scanln(&response)
 	response = strings.TrimSpace(strings.ToLower(response))

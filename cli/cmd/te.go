@@ -133,7 +133,7 @@ func runTeeRepin() {
 	pinned, _ := e2ee.TeeSigningPins()
 	pinnedPosture := e2ee.PinnedTeeAttestationLabel()
 	keySame := pinned != nil && pinned.Ed25519 == offer.Ed25519 && pinned.Mldsa == offer.Mldsa
-	if keySame && pinnedPosture == offer.PostureLabel() {
+	if keySame && (pinnedPosture == "" || pinnedPosture == offer.PostureLabel()) {
 		output.PrintInfo("The server is attesting to the key set already pinned; nothing to move.")
 		return
 	}
@@ -155,7 +155,7 @@ func runTeeRepin() {
 	fmt.Println()
 	fmt.Println("  The same server answers both the download and this attestation, so")
 	fmt.Println("  compare the new fingerprint against the release notes and the public")
-	fmt.Println("  pigcloud-tee history before accepting it. See /security#scanner-identity.")
+	fmt.Println("  pigcloud-tee history before accepting it. See /security#integrity.")
 	fmt.Println()
 
 	answer, hadTerminal := cmdutil.ConfirmActionStrict("Move the pin to the offered attestation?", teRepinForce)

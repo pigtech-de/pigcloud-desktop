@@ -132,11 +132,11 @@ var restoreCmd = &cobra.Command{
 	Use:     "rs <path-or-node-id>",
 	GroupID: GroupFiles,
 	Aliases: []string{"restore"},
-	Short:   "Restore an item from the recycling bin",
-	Long: `Restore a file or directory from the recycling bin to its original location.
+	Short:   "Restore an item from the trash",
+	Long: `Restore a file or directory from the trash to its original location.
 
 Accepts either a path ('/photo.jpg') or a 32-char hex node ID from 'pc tb ls'.
-Paths are resolved against the recycling bin; if multiple deleted items share
+Paths are resolved against the trash; if multiple deleted items share
 the same name, you'll be asked which to restore.`,
 	Example: `pc rs /report.pdf                 # Restore by path (prompts on collision)
 pc rs abc123def456...           # Restore by node ID from 'pc tb' output`,
@@ -221,7 +221,7 @@ func runRestore(arg string) {
 func resolveTrashPath(ctx context.Context, input string) string {
 	_, payload := cmdutil.ExecuteCommand[api.TrashListPayload](ctx, "tb", map[string]string{}, ExitWithError)
 	if len(payload.Items) == 0 {
-		output.PrintError("Recycling bin is empty")
+		output.PrintError("Trash is empty")
 		return ""
 	}
 
@@ -251,7 +251,7 @@ func resolveTrashPath(ctx context.Context, input string) string {
 	}
 
 	if len(matches) == 0 {
-		output.PrintError("No item named " + target + " in recycling bin")
+		output.PrintError("No item named " + target + " in trash")
 		return ""
 	}
 	if len(matches) == 1 {

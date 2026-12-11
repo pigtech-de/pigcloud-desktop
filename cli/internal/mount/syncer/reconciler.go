@@ -26,12 +26,15 @@ type Reconciler struct {
 	store      *cache.Store
 	interval   time.Duration
 	nextFull   time.Time
+	root       *SyncRoot
 
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
 func (r *Reconciler) SetStore(s *cache.Store) { r.store = s }
+
+func (r *Reconciler) SetSyncRoot(root *SyncRoot) { r.root = root }
 
 func NewReconciler(syncDir, remotePath string, cacheDB *cache.DB, interval time.Duration) *Reconciler {
 	if interval <= 0 {
@@ -43,7 +46,7 @@ func NewReconciler(syncDir, remotePath string, cacheDB *cache.DB, interval time.
 	if last, err := strconv.ParseInt(cacheDB.GetMeta(fullSweepMetaKey), 10, 64); err == nil && last > 0 {
 		nextFull = time.Unix(last, 0).Add(fullSweepInterval)
 	}
-	return &Reconciler{syncDir: syncDir, remotePath: remotePath, cacheDB: cacheDB, interval: interval, nextFull: nextFull}
+	return &Reconciler{syncDir: syncDir, remotePath: remotePath, cacheDB: cacheDB, interval: interval, nextFull: nextFull, root: newSyncRoot(syncDir)}
 }
 
 func (r *Reconciler) Start() {
@@ -87,6 +90,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) int { return r.sweep(ctx, fa
 func (r *Reconciler) ReconcileFull(ctx context.Context) int { return r.sweep(ctx, true) }
 
 func (r *Reconciler) sweep(ctx context.Context, full bool) int {
+	if r.root.Lost() != "" {
+		return 0
+	}
 	healed := 0
 	filepath.WalkDir(r.syncDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {

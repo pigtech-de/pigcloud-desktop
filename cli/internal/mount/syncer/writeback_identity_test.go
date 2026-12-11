@@ -27,6 +27,7 @@ type identityServer struct {
 	mks     []map[string]string
 	rms     int
 	ulReply func(opts map[string]string, n int) (int, string)
+	inReply func() (int, string)
 }
 
 func (s *identityServer) handle(t *testing.T) http.HandlerFunc {
@@ -63,8 +64,12 @@ func (s *identityServer) handle(t *testing.T) http.HandlerFunc {
 			s.rms++
 			io.WriteString(w, `{"success":true}`)
 		case "in":
-			w.WriteHeader(http.StatusNotFound)
-			io.WriteString(w, `{"success":false,"message":"not found"}`)
+			status, body := http.StatusNotFound, `{"success":false,"message":"not found"}`
+			if s.inReply != nil {
+				status, body = s.inReply()
+			}
+			w.WriteHeader(status)
+			io.WriteString(w, body)
 		default:
 			t.Errorf("unexpected request %q", command.Command)
 			w.WriteHeader(http.StatusBadRequest)
@@ -377,5 +382,54 @@ func TestAnUnresolvableParentDefersTheCreate(t *testing.T) {
 	}
 	if err := writer.processMkdir(context.Background(), entries[0]); err == nil || isPermanent(err) {
 		t.Fatalf("mkdir with an unresolved parent: %v; want a transient refusal", err)
+	}
+}
+
+func TestADeleteGoesOutOnlyWhileTheServerStillHoldsTheRecordedNode(t *testing.T) {
+	const recorded = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	found := func(node string) string { return `{"success":true,"details":{"nodeId":"` + node + `"}}` }
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		reappear   bool
+		wantRm     bool
+		wantAuth   bool
+		wantQueued bool
+		wantLocal  bool
+	}{
+		{name: "same node", status: 200, body: found(recorded), wantRm: true, wantLocal: true},
+		{name: "replaced node", status: 200, body: found(other)},
+		{name: "replaced node while the file comes back", status: 200, body: found(other), reappear: true, wantLocal: true},
+		{name: "refused sign-in", status: 401, body: `{"success":false,"message":"no"}`, wantAuth: true, wantQueued: true, wantLocal: true},
+		{name: "server error", status: 500, body: `{"success":false,"message":"boom"}`, wantQueued: true, wantLocal: true},
+		{name: "already gone", status: 404, body: `{"success":false,"message":"missing"}`, wantRm: true, wantLocal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIdentityFixture(t)
+			id, err := f.db.UpsertInode(&cache.Inode{RemotePath: "f.txt", DisplayName: "f.txt", Size: 3, Etag: "v1", SyncStatus: cache.StatusSynced})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.db.SetInodeNodeID(id, recorded)
+			f.db.SetLocalContentForVersion(id, digestOf("old"), 1, "v1")
+			f.server.inReply = func() (int, string) {
+				if tc.reappear {
+					writeFile(t, filepath.Join(f.local, "f.txt"), "edited elsewhere")
+				}
+				return tc.status, tc.body
+			}
+			f.db.EnqueueWriteback(id, "delete", "f.txt", "")
+			f.writer.processEntry(context.Background(), f.claimOne(t))
+			rows, _ := f.db.PendingDeletes()
+			_, baseline, _, _ := f.db.LocalContentState(id)
+			if rm := f.server.rms > 0; rm != tc.wantRm || f.writer.auth.Held() != tc.wantAuth || (len(rows) > 0) != tc.wantQueued {
+				t.Fatalf("rm %v (want %v), sign-in hold %v (want %v), still queued %v (want %v)", rm, tc.wantRm, f.writer.auth.Held(), tc.wantAuth, len(rows) > 0, tc.wantQueued)
+			}
+			if !tc.wantRm && (baseline != "") != tc.wantLocal {
+				t.Fatalf("local record kept %v, want %v", baseline != "", tc.wantLocal)
+			}
+		})
 	}
 }

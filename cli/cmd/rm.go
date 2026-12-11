@@ -29,13 +29,13 @@ var rmCmd = &cobra.Command{
 
 Accepts multiple paths and glob patterns (* ? [], last path segment only).
 
-By default, items are moved to the recycling bin and can be restored later.
-Items in the recycling bin are automatically deleted after 30 days.
+By default, items are moved to the trash and can be restored later.
+Items in the trash are automatically deleted after 30 days.
 
-Use --permanent to bypass the recycling bin and delete immediately.
+Use --permanent to bypass the trash and delete immediately.
 
 Flags:
-  -p, --permanent   Permanently delete, bypassing the recycling bin
+  -p, --permanent   Permanently delete, bypassing the trash
   -d, --dry-run     Show what would be deleted without actually deleting
   -f, --force       Skip confirmation prompt`,
 	Example: `pc rm /old-report.pdf              # Trash one file
@@ -50,7 +50,7 @@ pc rm "/logs/*.log" -p -f          # Permanently delete, no prompt`,
 }
 
 func init() {
-	rmCmd.Flags().BoolVarP(&rmPermanent, "permanent", "p", false, "Permanently delete, bypassing the recycling bin")
+	rmCmd.Flags().BoolVarP(&rmPermanent, "permanent", "p", false, "Permanently delete, bypassing the trash")
 	rmCmd.Flags().BoolVarP(&rmDry, "dry-run", "d", false, "Show what would be deleted without actually deleting")
 	rmCmd.Flags().BoolVarP(&rmForce, "force", "f", false, "Skip confirmation prompt")
 	rootCmd.AddCommand(rmCmd)
@@ -81,14 +81,14 @@ func runRmGlob(ctx context.Context, pattern string) {
 			if rmPermanent {
 				output.PrintInfo("[dry-run] Would permanently delete " + output.PrintPath(m.Path))
 			} else {
-				output.PrintInfo("[dry-run] Would move to recycling bin: " + output.PrintPath(m.Path))
+				output.PrintInfo("[dry-run] Would move to trash: " + output.PrintPath(m.Path))
 			}
 		}
 		return
 	}
 
-	if !GetJSONOutput() && !GetQuietOutput() {
-		prompt := fmt.Sprintf("Move %d items matching %q to the recycling bin?", len(matches), pattern)
+	if !GetQuietOutput() {
+		prompt := fmt.Sprintf("Move %d items matching %q to the trash?", len(matches), pattern)
 		if rmPermanent {
 			prompt = fmt.Sprintf("Permanently delete %d items matching %q? This cannot be undone.", len(matches), pattern)
 		}
@@ -115,7 +115,7 @@ func runRmGlob(ctx context.Context, pattern string) {
 		if payload.Permanent {
 			output.PrintSuccess(fmt.Sprintf("Permanently deleted %d items matching %s", payload.Count, payload.Pattern))
 		} else {
-			output.PrintSuccess(fmt.Sprintf("Moved %d items matching %s to recycling bin", payload.Count, payload.Pattern))
+			output.PrintSuccess(fmt.Sprintf("Moved %d items matching %s to trash", payload.Count, payload.Pattern))
 		}
 	}
 }
@@ -123,7 +123,7 @@ func runRmGlob(ctx context.Context, pattern string) {
 func runRmSingle(ctx context.Context, targetPath string) {
 	resolvedPath := cmdutil.ResolvePath(targetPath)
 
-	if rmPermanent && !GetJSONOutput() && !GetQuietOutput() {
+	if rmPermanent && !GetQuietOutput() {
 		prompt := fmt.Sprintf("Permanently delete %q? This cannot be undone.", filepath.Base(resolvedPath))
 		if !cmdutil.ConfirmAction(prompt, rmForce) {
 			output.PrintInfo("Cancelled")
@@ -153,7 +153,7 @@ func runRmSingle(ctx context.Context, targetPath string) {
 		if payload.Permanent {
 			output.PrintInfo("[dry-run] Would permanently delete " + output.PrintPath(payload.Path))
 		} else {
-			output.PrintInfo("[dry-run] Would move to recycling bin: " + output.PrintPath(payload.Path))
+			output.PrintInfo("[dry-run] Would move to trash: " + output.PrintPath(payload.Path))
 		}
 		return
 	}
@@ -163,12 +163,12 @@ func runRmSingle(ctx context.Context, targetPath string) {
 			if payload.Permanent {
 				output.PrintSuccess(fmt.Sprintf("Permanently deleted %d items matching %s", payload.Count, payload.Pattern))
 			} else {
-				output.PrintSuccess(fmt.Sprintf("Moved %d items matching %s to recycling bin", payload.Count, payload.Pattern))
+				output.PrintSuccess(fmt.Sprintf("Moved %d items matching %s to trash", payload.Count, payload.Pattern))
 			}
 		} else if payload.Permanent {
 			output.PrintSuccess("Permanently deleted " + output.PrintPath(payload.Path))
 		} else {
-			output.PrintSuccess("Moved to recycling bin: " + output.PrintPath(payload.Path))
+			output.PrintSuccess("Moved to trash: " + output.PrintPath(payload.Path))
 		}
 	}
 }

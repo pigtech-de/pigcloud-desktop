@@ -7,49 +7,70 @@ export function nativeStrings(dictionaries, locale) {
     };
 }
 
-export function traySummary(snapshot, t) {
-    let pending = 0;
-    let failed = 0;
-    for (const pair of snapshot.pairs || []) {
-        pending += Number(pair.status?.pendingCount) || 0;
-        failed += (Number(pair.status?.failedCount) || 0) + (Number(pair.status?.failedDownloadCount) || 0);
-    }
-    return t('desktopNativeSummary', {state: t(stateKey(snapshot.state)), pending, failed});
+import {anyRunning} from './host-appearance.mjs';
+
+const STATE_KEYS = {
+    running: 'desktopNativeStateRunning', starting: 'desktopNativeStateStarting', stopped: 'desktopNativeStateStopped',
+    locked: 'desktopNativeStateLocked', attention: 'desktopNativeStateAttention', failed: 'desktopNativeStateAttention',
+    stale: 'desktopNativeStateAttention', mismatch: 'desktopNativeStateAttention', notConfigured: 'desktopNativeStateSignIn',
+    noCli: 'desktopNativeStateNoCli', unsupportedEndpoint: 'desktopNativeStateOtherServer',
+};
+const STARTABLE = new Set(['stopped', 'failed', 'stale', 'locked']);
+const TROUBLED = new Set(['failed', 'stale', 'mismatch']);
+
+export function needsAttention(pair) {
+    const status = pair?.status;
+    return TROUBLED.has(pair?.state) || Boolean(status && (status.conflictHeld > 0 || status.massDeleteHeld > 0
+        || status.holdError || status.rootLost || status.authRefused));
 }
 
-function stateKey(state) {
-    return {noCli: 'syncMissingCli', notConfigured: 'syncLoginRequired', failed: 'syncError'}[state]
-        || `sync${state?.[0]?.toUpperCase() || ''}${state?.slice(1) || ''}`;
+export function trayState(snapshot) {
+    return snapshot?.state === 'running' && (snapshot.pairs || []).some(needsAttention) ? 'attention' : snapshot?.state;
+}
+
+function stateLabel(state, t) {
+    return t(STATE_KEYS[state] || 'desktopNativeStateUnavailable');
+}
+
+export function traySummary(snapshot, t) {
+    return t('desktopNativeSummary', {state: stateLabel(trayState(snapshot), t)});
 }
 
 export function trayMenu(snapshot, t, actions) {
+    const pairs = snapshot.pairs || [];
+    const running = anyRunning(snapshot);
+    const hostOnly = snapshot.hostOnly || {};
     const items = [
         {label: traySummary(snapshot, t), enabled: false},
         {type: 'separator'},
         {label: t('desktopNativeOpen'), click: actions.open},
         {label: t('desktopNativeSettings'), click: actions.settings},
-        {label: t('desktopNativeStartAll'), click: () => actions.start()},
-        {label: t('desktopNativeStopAll'), click: () => actions.stop()},
+        {label: t('desktopNativeStartAll'), enabled: pairs.some(pair => STARTABLE.has(pair.state)), click: () => actions.start()},
+        {label: t('desktopNativeStopAll'), enabled: running || hostOnly.stoppableMounts > 0, click: () => actions.stop()},
     ];
-    for (const pair of snapshot.pairs || []) {
+    for (const pair of pairs) {
         const name = Array.from(String(pair.remotePath || '/')).filter(character => {
             const code = character.codePointAt(0);
             return code >= 0x20 && !(code >= 0x7f && code <= 0x9f)
                 && !(code >= 0x202a && code <= 0x202e) && !(code >= 0x2066 && code <= 0x2069);
         }).join('').replaceAll('&', '&&');
-        const active = pair.state === 'running' || pair.state === 'starting';
+        const active = pair.state === 'running' || pair.state === 'starting' || Boolean(hostOnly.stoppablePairs?.includes(pair.id));
         items.push({label: name, submenu: [
-            {label: t(stateKey(pair.state)), enabled: false},
+            {label: stateLabel(needsAttention(pair) ? 'attention' : pair.state, t), enabled: false},
             {type: 'separator'},
-            {label: t('desktopNativeStart'), enabled: !active, click: () => actions.start(pair.id)},
+            {label: t('desktopNativeStart'), enabled: STARTABLE.has(pair.state), click: () => actions.start(pair.id)},
             {label: t('desktopNativeStop'), enabled: active, click: () => actions.stop(pair.id)},
             {label: t('desktopNativeOpenFolder'), click: () => actions.folder(pair.id)},
         ]});
     }
     items.push({type: 'separator'});
-    if (snapshot.updates?.downloaded && snapshot.updates.installable) {
+    const updates = snapshot.updates;
+    if (updates?.downloaded && updates.installable) {
         items.push({label: t('desktopNativeUpdateReady'), click: actions.install});
+    } else if (updates?.state === 'available' && updates.installable && !updates.waiting) {
+        items.push({label: t('desktopNativeUpdateDownload'), click: actions.install});
     }
+    if (running || hostOnly.otherMounts > 0) items.push({label: t('desktopNativeQuitKeepsSync'), enabled: false});
     items.push({label: t('desktopNativeQuit'), click: actions.quit});
     return items;
 }

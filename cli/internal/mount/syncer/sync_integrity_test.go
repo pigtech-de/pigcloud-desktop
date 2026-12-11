@@ -3,6 +3,7 @@ package syncer
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -751,12 +752,7 @@ func TestDecryptedNamesNeverReachTheLog(t *testing.T) {
 	watcher.syncFile(filepath.Join(syncDir, name))
 
 	wb := NewWritebackProcessor(vfs.New("", db, nil, nil, nil, nil, nil, nil, nil, nil), nil, db, store, syncDir)
-	calls := 0
 	wb.upload = func(context.Context, *cache.WritebackEntry) (uploadedContent, error) {
-		calls++
-		if calls == 1 {
-			return uploadedContent{}, errTeeSealStale
-		}
 		return uploadedContent{}, fmt.Errorf("upload %s: %w", name, &api.RequestError{Kind: api.KindRateLimited, StatusCode: 429, Err: errors.New("slow down " + name)})
 	}
 	rows, err := db.DequeueWriteback(10, 0)
@@ -1288,6 +1284,45 @@ func TestUnmountedOrMassDeleteIsHeld(t *testing.T) {
 			t.Fatalf("one detection pass queued %d remote deletes", n)
 		}
 	})
+	t.Run("small folder emptied", func(t *testing.T) {
+		w, db, _ := setup(t)
+		for i := range 6 {
+			tracked(t, db, fmt.Sprintf("Media/f%d.mov", i))
+		}
+		w.rescan(context.Background())
+		if n, _ := db.PendingWritebackCount(); n != 0 || db.MassDeleteHeld() != 6 {
+			t.Fatalf("emptying a small folder queued %d remote deletes (held %d)", n, db.MassDeleteHeld())
+		}
+	})
+	t.Run("root missing", func(t *testing.T) {
+		syncDir := filepath.Join(t.TempDir(), "Sync")
+		if err := os.MkdirAll(filepath.Join(syncDir, ".pigcloud"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := cache.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		w, err := NewWatcher(syncDir, "", db, nil, nil, nil, &sync.Map{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(w.Stop)
+		w.SetSyncRoot(OpenSyncRoot(syncDir, db))
+		id := tracked(t, db, "a.mov")
+		if err := os.RemoveAll(syncDir); err != nil {
+			t.Fatal(err)
+		}
+		w.rescan(context.Background())
+		w.handleRemove(context.Background(), filepath.Join(syncDir, "a.mov"))
+		if active, _ := db.HasActiveWriteback(id, "delete"); active {
+			t.Fatal("a vanished sync folder was deleted remotely")
+		}
+		if w.root.Lost() == "" {
+			t.Fatal("a vanished sync folder was not reported")
+		}
+	})
 }
 
 func TestReconcilerScheduleAndSignatureSurviveRestart(t *testing.T) {
@@ -1414,5 +1449,575 @@ func TestFullSyncQueueHoldsNoGoroutinePerPath(t *testing.T) {
 	time.Sleep(watchDebounce + time.Second)
 	if extra := runtime.NumGoroutine() - before; extra > 20 {
 		t.Fatalf("%d goroutines parked on a full sync queue, one per pending path", extra)
+	}
+}
+
+type gatedPair struct {
+	syncDir string
+	dbDir   string
+	db      *cache.DB
+	w       *WritebackProcessor
+	clock   time.Time
+	sent    int
+	uploads int
+}
+
+func newGatedPair(t *testing.T) *gatedPair {
+	p := &gatedPair{syncDir: filepath.Join(t.TempDir(), "Sync"), clock: time.Now()}
+	if err := os.MkdirAll(p.syncDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p.dbDir = t.TempDir()
+	db, err := cache.Open(p.dbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	p.db = db
+	p.w = NewWritebackProcessor(vfs.New("", db, nil, nil, nil, nil, nil, nil, nil, nil), nil, db, nil, p.syncDir)
+	p.w.SetSyncRoot(OpenSyncRoot(p.syncDir, db))
+	p.w.now = func() time.Time { return p.clock }
+	p.w.remove = func(context.Context, *cache.WritebackEntry) error { p.sent++; return errDeleteSuperseded }
+	p.w.upload = func(context.Context, *cache.WritebackEntry) (uploadedContent, error) {
+		p.uploads++
+		return uploadedContent{}, errors.New("stub")
+	}
+	return p
+}
+
+func (p *gatedPair) track(t *testing.T, remote string) int64 {
+	id, err := p.db.UpsertInode(&cache.Inode{RemotePath: remote, DisplayName: filepath.Base(remote), Size: 3, Etag: "v1", SyncStatus: cache.StatusSynced})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.db.SetLocalContentForVersion(id, digestOf("old"), 1, "v1")
+	return id
+}
+
+func (p *gatedPair) queueDeletes(t *testing.T, n int) {
+	for i := range n {
+		remote := fmt.Sprintf("f%d.txt", i)
+		if err := p.db.EnqueueWriteback(p.track(t, remote), "delete", remote, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (p *gatedPair) flushAt(t *testing.T, offset time.Duration) {
+	rows, _ := p.db.PendingDeletes()
+	for _, r := range rows {
+		if r.Status != cache.StatusHeld {
+			p.db.DeferWriteback(r.ID, "", r.Attempts, 0)
+		}
+	}
+	p.clock = p.clock.Add(offset)
+	if _, err := p.w.FlushAll(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQueuedDeletesAreNotSentOnceTheSyncFolderIsRemoved(t *testing.T) {
+	p := newGatedPair(t)
+	p.queueDeletes(t, 1)
+	p.flushAt(t, 0)
+	if err := os.RemoveAll(p.syncDir); err != nil {
+		t.Fatal(err)
+	}
+	p.flushAt(t, time.Minute)
+	if rows, _ := p.db.PendingDeletes(); p.sent != 0 || len(rows) != 1 {
+		t.Fatalf("a removed sync folder sent %d deletes (%d still queued)", p.sent, len(rows))
+	}
+}
+
+func TestLiveDeletesWaitForTheQuietWindowAndMassDeletesAreHeld(t *testing.T) {
+	t.Run("below the threshold", func(t *testing.T) {
+		p := newGatedPair(t)
+		for i := range 10 {
+			p.track(t, fmt.Sprintf("keep%d.txt", i))
+		}
+		p.queueDeletes(t, 2)
+		p.flushAt(t, 0)
+		p.flushAt(t, deleteQuietWindow-time.Second)
+		if p.sent != 0 {
+			t.Fatalf("%d deletes went out inside the quiet window", p.sent)
+		}
+		p.flushAt(t, 2*time.Second)
+		if p.sent != 2 {
+			t.Fatalf("%d of 2 deletes went out after the quiet window", p.sent)
+		}
+	})
+	t.Run("above the threshold", func(t *testing.T) {
+		p := newGatedPair(t)
+		p.queueDeletes(t, 6)
+		p.flushAt(t, 0)
+		p.flushAt(t, deleteQuietWindow+time.Second)
+		if p.sent != 0 || p.db.MassDeleteHeld() != 6 {
+			t.Fatalf("emptying the folder sent %d deletes (held %d)", p.sent, p.db.MassDeleteHeld())
+		}
+		if _, err := ReleaseHeldDeletes(p.db, nil, "restore"); err != nil {
+			t.Fatal(err)
+		}
+		p.flushAt(t, time.Minute)
+		if rows, _ := p.db.PendingDeletes(); p.sent != 0 || len(rows) != 0 {
+			t.Fatalf("restored files were deleted (%d sent, %d still queued)", p.sent, len(rows))
+		}
+	})
+}
+
+func TestSwappedSyncFolderUploadsNothing(t *testing.T) {
+	p := newGatedPair(t)
+	id := p.track(t, "notes.txt")
+	writeFile(t, filepath.Join(p.syncDir, "notes.txt"), "old")
+	if err := p.db.EnqueueWriteback(id, "upload", "notes.txt", ""); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReconciler(p.syncDir, "", p.db, 0)
+	r.SetSyncRoot(p.w.root)
+	if err := os.RemoveAll(p.syncDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p.syncDir, ".pigcloud"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(p.syncDir, ".pigcloud", rootMarkerName), "another folder")
+	writeFile(t, filepath.Join(p.syncDir, "foreign.txt"), "not ours")
+	r.ReconcileFull(context.Background())
+	p.flushAt(t, time.Minute)
+	if in, _ := p.db.GetInodeByPath("foreign.txt"); p.uploads != 0 || in != nil {
+		t.Fatalf("a swapped sync folder uploaded %d files (foreign tracked: %v)", p.uploads, in != nil)
+	}
+}
+
+func TestRestoreWhileRowsAreClaimedSendsNoDelete(t *testing.T) {
+	p := newGatedPair(t)
+	for i := range 20 {
+		p.track(t, fmt.Sprintf("keep%d.txt", i))
+	}
+	p.queueDeletes(t, 30)
+	p.flushAt(t, 0)
+	rows, _ := p.db.PendingDeletes()
+	for _, r := range rows {
+		p.db.DeferWriteback(r.ID, "", r.Attempts, 0)
+	}
+	claimed, err := p.db.DequeueWriteback(processBatchSize, 0)
+	if err != nil || len(claimed) == 0 {
+		t.Fatalf("fixture claimed %d rows (%v)", len(claimed), err)
+	}
+	var held []int64
+	for _, r := range rows {
+		held = append(held, r.InodeID)
+	}
+	p.db.SetMassDeleteHeld("writeback", held)
+	if _, err := ReleaseHeldDeletes(p.db, nil, "restore"); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range claimed {
+		p.w.processEntry(context.Background(), e)
+	}
+	p.flushAt(t, time.Hour)
+	if left, _ := p.db.PendingDeletes(); p.sent != 0 || len(left) != 0 {
+		t.Fatalf("restore left %d delete rows and sent %d remote deletes", len(left), p.sent)
+	}
+}
+
+func TestLocalFilePresentAtSendTimeCancelsTheDelete(t *testing.T) {
+	p := newGatedPair(t)
+	for i := range 10 {
+		p.track(t, fmt.Sprintf("keep%d.txt", i))
+	}
+	p.queueDeletes(t, 2)
+	writeFile(t, filepath.Join(p.syncDir, "f0.txt"), "old")
+	writeFile(t, filepath.Join(p.syncDir, "f1.txt"), "edited since")
+	docs, err := p.db.UpsertInode(&cache.Inode{RemotePath: "Docs", DisplayName: "Docs", IsDir: true, SyncStatus: cache.StatusSynced})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.db.EnqueueWriteback(docs, "delete", "Docs", "")
+	if err := os.Mkdir(filepath.Join(p.syncDir, "Docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p.flushAt(t, 0)
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	if left, _ := p.db.PendingDeletes(); p.sent != 0 || len(left) != 0 {
+		t.Fatalf("files present locally were deleted remotely (%d sent, %d still queued)", p.sent, len(left))
+	}
+	if in, _ := p.db.GetInodeByPath("f1.txt"); in == nil {
+		t.Fatal("the edited file lost its record")
+	} else if active, _ := p.db.HasActiveWriteback(in.ID, "upload"); !active {
+		t.Fatal("the edited file was not queued for upload")
+	}
+}
+
+func TestAFailedReleaseLeavesTheHoldPublished(t *testing.T) {
+	for _, tc := range []struct{ choice, trigger string }{
+		{"restore", "CREATE TRIGGER fail_release BEFORE DELETE ON writeback_queue BEGIN SELECT RAISE(ABORT, 'disk gone'); END"},
+		{"delete", "CREATE TRIGGER fail_release BEFORE UPDATE ON writeback_queue BEGIN SELECT RAISE(ABORT, 'disk gone'); END"},
+	} {
+		t.Run(tc.choice, func(t *testing.T) {
+			p := newGatedPair(t)
+			p.queueDeletes(t, 6)
+			p.flushAt(t, 0)
+			p.flushAt(t, deleteQuietWindow+time.Second)
+			if p.db.MassDeleteHeld() != 6 {
+				t.Fatalf("fixture held %d, want 6", p.db.MassDeleteHeld())
+			}
+			raw, err := sql.Open("sqlite", filepath.Join(p.dbDir, "mount_cache.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.Exec(tc.trigger); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReleaseHeldDeletes(p.db, nil, tc.choice); err == nil {
+				t.Fatal("the release reported success over a failing database")
+			}
+			if n := p.db.MassDeleteHeld(); n != 6 {
+				t.Fatalf("a failed %s left %d of 6 deletes published as held", tc.choice, n)
+			}
+		})
+	}
+}
+
+func TestChurningDeletesAreDecidedWithinTheCap(t *testing.T) {
+	p := newGatedPair(t)
+	var ids []int64
+	for i := range 200 {
+		ids = append(ids, p.track(t, fmt.Sprintf("f%d.txt", i)))
+	}
+	steps := int(deleteWaitCap/(5*time.Second)) + 2
+	for i := range steps {
+		p.db.EnqueueWriteback(ids[i], "delete", fmt.Sprintf("f%d.txt", i), "")
+		p.flushAt(t, 5*time.Second)
+	}
+	if p.sent == 0 && p.db.MassDeleteHeld() == 0 {
+		t.Fatalf("a delete every 5 s for %s was neither sent nor held", time.Duration(steps)*5*time.Second)
+	}
+}
+
+func TestDeletesAfterAConfirmAreHeldEvenForASmallPair(t *testing.T) {
+	p := newGatedPair(t)
+	if err := p.w.root.Confirm(); err != nil {
+		t.Fatal(err)
+	}
+	p.queueDeletes(t, 4)
+	p.flushAt(t, 0)
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	if p.sent != 0 || p.db.MassDeleteHeld() != 4 {
+		t.Fatalf("after a Confirm a 4-file pair sent %d deletes (held %d)", p.sent, p.db.MassDeleteHeld())
+	}
+	token, err := p.w.root.confirmToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.w.FinishConfirmPass(token); err != nil {
+		t.Fatal(err)
+	}
+	reopened := OpenSyncRoot(p.syncDir, p.db)
+	if reopened.ConfirmPassPending() || p.db.MassDeleteHeld() != 4 {
+		t.Fatalf("ending the pass: pending %v, held %d", reopened.ConfirmPassPending(), p.db.MassDeleteHeld())
+	}
+}
+
+func TestATrickleOfSingleDeletesIsHeldOnceTheHourCrossesTheRule(t *testing.T) {
+	p := newGatedPair(t)
+	var ids []int64
+	for i := range 40 {
+		ids = append(ids, p.track(t, fmt.Sprintf("f%d.txt", i)))
+	}
+	p.w.remove = func(_ context.Context, e *cache.WritebackEntry) error {
+		p.sent++
+		p.w.finishDelete(e)
+		return nil
+	}
+	for i, id := range ids {
+		if err := p.db.EnqueueWriteback(id, "delete", fmt.Sprintf("f%d.txt", i), ""); err != nil {
+			t.Fatal(err)
+		}
+		p.flushAt(t, 0)
+		p.flushAt(t, deleteQuietWindow+time.Second)
+	}
+	if p.sent > len(ids)/2 || p.db.MassDeleteHeld() == 0 {
+		t.Fatalf("a trickle deleted %d of %d files remotely (held %d)", p.sent, len(ids), p.db.MassDeleteHeld())
+	}
+}
+
+func TestAReleasedRowDoesNotExemptALaterDeleteOfTheSameInode(t *testing.T) {
+	p := newGatedPair(t)
+	p.queueDeletes(t, 6)
+	p.flushAt(t, 0)
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	if p.db.MassDeleteHeld() != 6 {
+		t.Fatalf("fixture held %d, want 6", p.db.MassDeleteHeld())
+	}
+	if _, err := ReleaseHeldDeletes(p.db, nil, "delete"); err != nil {
+		t.Fatal(err)
+	}
+	p.flushAt(t, time.Minute)
+	if p.sent != 6 {
+		t.Fatalf("the release sent %d of 6", p.sent)
+	}
+	for i := range 6 {
+		in, _ := p.db.GetInodeByPath(fmt.Sprintf("f%d.txt", i))
+		p.db.EnqueueWriteback(in.ID, "delete", in.RemotePath, "")
+	}
+	p.flushAt(t, 0)
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	if p.sent != 6 || p.db.MassDeleteHeld() != 6 {
+		t.Fatalf("a later mass delete of released inodes sent %d (held %d)", p.sent-6, p.db.MassDeleteHeld())
+	}
+}
+
+func TestRestartWithAMissingOrForeignMarkerStaysPausedUntilConfirm(t *testing.T) {
+	for _, swap := range []func(t *testing.T, dir string){
+		func(t *testing.T, dir string) { os.Remove(filepath.Join(dir, ".pigcloud", rootMarkerName)) },
+		func(t *testing.T, dir string) {
+			writeFile(t, filepath.Join(dir, ".pigcloud", rootMarkerName), "another folder")
+		},
+	} {
+		p := newGatedPair(t)
+		keep := p.track(t, "keep.txt")
+		writeFile(t, filepath.Join(p.syncDir, "keep.txt"), "old")
+		swap(t, p.syncDir)
+		root := OpenSyncRoot(p.syncDir, p.db)
+		p.w.SetSyncRoot(root)
+		p.queueDeletes(t, 1)
+		p.db.EnqueueWriteback(keep, "upload", "keep.txt", "")
+		p.flushAt(t, time.Minute)
+		p.flushAt(t, time.Minute)
+		if root.Lost() == "" || p.sent != 0 || p.uploads != 0 {
+			t.Fatalf("a restart over a changed marker synced: lost=%q sent %d uploads %d", root.Lost(), p.sent, p.uploads)
+		}
+		if err := root.Confirm(); err != nil {
+			t.Fatal(err)
+		}
+		rows, _ := p.db.DequeueWriteback(100, time.Now().Add(time.Hour).Unix())
+		for _, r := range rows {
+			p.db.DeferWriteback(r.ID, "", r.Attempts, 0)
+		}
+		p.flushAt(t, time.Minute)
+		if root.Lost() != "" || p.uploads == 0 {
+			t.Fatalf("confirm did not resume: lost=%q uploads %d", root.Lost(), p.uploads)
+		}
+	}
+}
+
+func TestAnUploadBehindALargeHoldGoesOutPromptly(t *testing.T) {
+	p := newGatedPair(t)
+	keep := p.track(t, "keep.txt")
+	for i := range 3 * processBatchSize {
+		p.track(t, fmt.Sprintf("other%d.txt", i))
+	}
+	p.queueDeletes(t, 3*processBatchSize+5)
+	p.flushAt(t, 0)
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	if p.db.MassDeleteHeld() == 0 {
+		t.Fatal("fixture: the mass delete was not held")
+	}
+	rows, _ := p.db.PendingDeletes()
+	p.db.EnqueueWriteback(keep, "upload", "keep.txt", "")
+	upload, _ := p.db.DequeueWriteback(1, time.Now().Add(time.Hour).Unix())
+	if len(upload) != 1 || upload[0].Action != "upload" {
+		t.Fatalf("held deletes are claimed ahead of the upload: %+v", upload[0])
+	}
+	p.db.DeferWriteback(upload[0].ID, "", 0, time.Now().Add(-time.Minute).Unix())
+	p.w.processBatch(context.Background())
+	if p.uploads != 1 {
+		t.Fatalf("an upload behind %d held deletes did not go out in the next batch", len(rows))
+	}
+}
+
+func TestAConfirmPassHoldsADeleteQueuedByWorkAfterItsRescan(t *testing.T) {
+	p := newGatedPair(t)
+	local := filepath.Join(p.syncDir, "a.txt")
+	if err := os.WriteFile(local, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := recordedSignature(info, time.Now().Add(-time.Minute))
+	if fileIdentity(sig) == "" {
+		t.Skip("no file identity on this platform")
+	}
+	id, err := p.db.UpsertInode(&cache.Inode{RemotePath: "a.txt", DisplayName: "a.txt", Size: 3, Etag: "v2", SyncStatus: cache.StatusSynced})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.db.SetLocalContentForVersion(id, digestOf("old"), 1, "v1")
+	p.db.SetInodeNodeID(id, "node-a")
+	p.db.SetLocalFileID(id, sig)
+	w, err := NewWatcher(p.syncDir, "", p.db, nil, nil, nil, &sync.Map{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetSyncRoot(p.w.root)
+	if err := os.Remove(local); err != nil {
+		t.Fatal(err)
+	}
+	w.handleRemove(context.Background(), local)
+	if len(w.vanished) != 1 {
+		t.Fatalf("the remove was not parked for a move: %d parked", len(w.vanished))
+	}
+	if err := p.w.root.Confirm(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		token, err := w.ConfirmPass(context.Background())
+		if err != nil {
+			done <- err
+			return
+		}
+		done <- p.w.FinishConfirmPass(token)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the confirm pass ended (%v) before the sync its rescan scheduled had run", err)
+	case <-time.After(2*watchDebounce + 2*time.Second):
+	}
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.Stop)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the confirm pass did not end once the workers ran")
+	}
+	p.flushAt(t, 0)
+	p.flushAt(t, time.Minute)
+	rows, _ := p.db.PendingDeletes()
+	if p.sent != 0 || len(rows) != 1 || rows[0].Status != cache.StatusHeld {
+		t.Fatalf("a delete queued during the confirm pass went out: sent %d, rows %d", p.sent, len(rows))
+	}
+}
+
+func TestAConfirmIssuedWhileTheLastPassFinishesKeepsItsOwnPass(t *testing.T) {
+	p := newGatedPair(t)
+	w, err := NewWatcher(p.syncDir, "", p.db, nil, nil, nil, &sync.Map{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetSyncRoot(p.w.root)
+	if err := p.w.root.Confirm(); err != nil {
+		t.Fatal(err)
+	}
+	first, err := w.ConfirmPass(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.w.batchMu.Lock()
+	finished := make(chan error, 1)
+	go func() { finished <- p.w.FinishConfirmPass(first) }()
+	if err := p.w.root.Confirm(); err != nil {
+		t.Fatal(err)
+	}
+	p.w.batchMu.Unlock()
+	if err := <-finished; err != nil {
+		t.Fatal(err)
+	}
+	if !p.w.root.ConfirmPassPending() {
+		t.Fatal("finishing the earlier pass cleared the flag of a Confirm issued while it waited")
+	}
+	second, err := w.ConfirmPass(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second == first {
+		t.Fatal("the second Confirm ran under the first Confirm's token")
+	}
+	if err := p.w.FinishConfirmPass(second); err != nil {
+		t.Fatal(err)
+	}
+	if p.w.root.ConfirmPassPending() {
+		t.Fatal("the second Confirm's own pass did not end it")
+	}
+}
+
+func TestABurstAfterAPersistentlyFailingDeleteStillWaitsTheQuietWindow(t *testing.T) {
+	p := newGatedPair(t)
+	for i := range 20 {
+		p.track(t, fmt.Sprintf("keep%d.txt", i))
+	}
+	stuck := p.track(t, "stuck.txt")
+	p.w.remove = func(_ context.Context, e *cache.WritebackEntry) error {
+		if e.InodeID == stuck {
+			return errors.New("server error")
+		}
+		p.sent++
+		return errDeleteSuperseded
+	}
+	if err := p.db.EnqueueWriteback(stuck, "delete", "stuck.txt", ""); err != nil {
+		t.Fatal(err)
+	}
+	p.flushAt(t, 0)
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	p.flushAt(t, 2*time.Minute)
+	for i := range 2 {
+		remote := fmt.Sprintf("burst%d.txt", i)
+		if err := p.db.EnqueueWriteback(p.track(t, remote), "delete", remote, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.flushAt(t, time.Second)
+	if p.sent != 0 {
+		t.Fatalf("a fresh burst sent %d deletes 1s after it was queued", p.sent)
+	}
+	p.flushAt(t, deleteQuietWindow+time.Second)
+	if p.sent != 2 {
+		t.Fatalf("the burst sent %d of 2 deletes after its quiet window", p.sent)
+	}
+}
+
+func TestAStopDuringAnUploadEndsWithinTheBudgetAndLeavesTheRowClaimable(t *testing.T) {
+	p := newGatedPair(t)
+	started := make(chan struct{}, 1)
+	p.w.upload = func(ctx context.Context, _ *cache.WritebackEntry) (uploadedContent, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return uploadedContent{}, ctx.Err()
+	}
+	id := p.track(t, "big.bin")
+	if err := p.db.EnqueueWriteback(id, "upload", "big.bin", ""); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := p.db.DequeueWriteback(10, 0)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim: %v, %d rows", err, len(claimed))
+	}
+	row := claimed[0].ID
+	p.db.DeferWriteback(row, "", 0, 0)
+	p.w.Start()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		p.w.Stop()
+		t.Fatal("the batch never claimed the upload")
+	}
+	stopped := make(chan time.Duration, 1)
+	go func() {
+		begin := time.Now()
+		p.w.FlushAll(200 * time.Millisecond)
+		p.w.Stop()
+		stopped <- time.Since(begin)
+	}()
+	select {
+	case took := <-stopped:
+		if took > 2*time.Second {
+			t.Fatalf("flush and stop took %s with a 200ms budget", took)
+		}
+	case <-time.After(3 * time.Second):
+		p.w.Stop()
+		<-stopped
+		t.Fatal("flush and stop were still blocked 3s behind an in-flight upload")
+	}
+	again, err := p.db.DequeueWriteback(10, 0)
+	if err != nil || len(again) != 1 || again[0].ID != row || again[0].Attempts != 0 {
+		t.Fatalf("the interrupted upload row was not claimable as it was: %v, %d rows", err, len(again))
 	}
 }

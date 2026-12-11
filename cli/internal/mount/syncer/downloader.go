@@ -22,6 +22,8 @@ import (
 	"pigcloud/internal/mount/vfs"
 )
 
+var errNotRegular = errors.New("local path is not a regular file")
+
 type Downloader struct {
 	syncDir    string
 	remotePath string
@@ -32,8 +34,11 @@ type Downloader struct {
 	suppress   *sync.Map
 	activity   ActivityFunc
 	fetchFile  func(context.Context, string) ([]byte, *api.DownloadResult, error)
+	auth       *AuthPause
+	root       *SyncRoot
 
-	dlSem chan struct{}
+	dlSem    chan struct{}
+	inFlight atomic.Int64
 
 	missingMu sync.Mutex
 	missing   []*cache.Inode
@@ -46,7 +51,13 @@ func (d *Downloader) SetActivityCallback(fn ActivityFunc) {
 	d.activity = fn
 }
 
+func (d *Downloader) InFlight() int { return int(d.inFlight.Load()) }
+
 func (d *Downloader) SetStore(s *cache.Store) { d.store = s }
+
+func (d *Downloader) SetAuthPause(a *AuthPause) { d.auth = a }
+
+func (d *Downloader) SetSyncRoot(r *SyncRoot) { d.root = r }
 
 func NewDownloader(syncDir, remotePath string, v *vfs.VFS, client *api.Client,
 	cacheDB *cache.DB, suppress *sync.Map) *Downloader {
@@ -57,6 +68,7 @@ func NewDownloader(syncDir, remotePath string, v *vfs.VFS, client *api.Client,
 		client:     client,
 		cacheDB:    cacheDB,
 		suppress:   suppress,
+		root:       newSyncRoot(syncDir),
 		dlSem:      make(chan struct{}, 4),
 	}
 }
@@ -79,6 +91,15 @@ func (d *Downloader) Stop() {
 }
 
 func (d *Downloader) InitialSync(ctx context.Context) error {
+	for d.root.Lost() != "" {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(rootPausePoll):
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, initialSyncLimit)
+	defer cancel()
 	mlog.Infof("downloader: starting initial sync")
 
 	os.RemoveAll(d.stagingDir())
@@ -116,7 +137,7 @@ func (d *Downloader) cleanupStaleEntries() int {
 	if renames, err := d.cacheDB.FailedRenames(); err == nil {
 		for _, e := range renames {
 			d.cacheDB.DeleteWriteback(e.ID)
-			if in, _ := d.cacheDB.GetInode(e.InodeID); in != nil {
+			if in, _ := d.cacheDB.GetInode(e.InodeID); in != nil && d.root.Lost() == "" {
 				requeueTree(d.cacheDB, in.RemotePath, d.localPathWithin)
 			}
 		}
@@ -183,6 +204,9 @@ func (d *Downloader) loop(ctx context.Context) {
 }
 
 func (d *Downloader) downloadPending(ctx context.Context) {
+	if d.root.Lost() != "" {
+		return
+	}
 	var wg sync.WaitGroup
 	d.walkForDownloads(ctx, d.vfs.Root, &wg)
 	wg.Wait()
@@ -203,6 +227,8 @@ func (d *Downloader) dispatchDownload(ctx context.Context, node *vfs.Node, wg *s
 	}
 	wg.Go(func() {
 		defer func() { <-d.dlSem }()
+		d.inFlight.Add(1)
+		defer d.inFlight.Add(-1)
 		err := d.downloadFile(ctx, node)
 		if onDone != nil {
 			onDone(node, err)
@@ -257,6 +283,7 @@ func (d *Downloader) walkForDownloads(ctx context.Context, node *vfs.Node, wg *s
 					return
 				}
 				d.cacheDB.ClearSyncFailure(n.ID, cache.FailureDownload)
+				d.auth.clear()
 			})
 		}
 		return
@@ -269,6 +296,51 @@ func (d *Downloader) walkForDownloads(ctx context.Context, node *vfs.Node, wg *s
 	for _, child := range node.ListChildren() {
 		d.walkForDownloads(ctx, child, wg)
 	}
+}
+
+func (d *Downloader) Awaiting() (map[string]int64, error) {
+	type candidate struct {
+		id         int64
+		path, etag string
+		size       int64
+	}
+	var found []candidate
+	var walk func(node *vfs.Node)
+	walk = func(node *vfs.Node) {
+		if !node.IsDir {
+			node.Mu.RLock()
+			if !node.Cached && !node.Dirty {
+				found = append(found, candidate{node.ID, node.RemotePath, node.Etag, node.Size})
+			}
+			node.Mu.RUnlock()
+			return
+		}
+		if !node.Loaded {
+			return
+		}
+		for _, child := range node.ListChildren() {
+			walk(child)
+		}
+	}
+	walk(d.vfs.Root)
+	ids := make([]int64, 0, len(found))
+	for _, c := range found {
+		ids = append(ids, c.id)
+	}
+	facts, err := d.cacheDB.DownloadFacts(ids)
+	awaiting := make(map[string]int64, len(found))
+	for _, c := range found {
+		if f, ok := facts[c.id]; err == nil && ok && d.skipsDownload(f, d.toLocalPath(c.path), c.etag) {
+			continue
+		}
+		awaiting[c.path] = c.size
+	}
+	return awaiting, err
+}
+
+func (d *Downloader) skipsDownload(f cache.DownloadFact, localPath, remoteEtag string) bool {
+	deleted := deletedAtVersion(f.Baseline, f.SyncedEtag, remoteEtag)
+	return f.Dirty || f.DeleteQueued || f.Permanent || deleted && missingAsDelete(d.cacheDB, localPath, func() bool { return deleted })
 }
 
 func (d *Downloader) downloadFile(ctx context.Context, node *vfs.Node) (retErr error) {
@@ -286,7 +358,8 @@ func (d *Downloader) downloadFile(ctx context.Context, node *vfs.Node) (retErr e
 	if err != nil || d.inodeDirty(node.ID) {
 		return d.markLocalConflict(node, "local file cannot be replaced while local changes are pending")
 	}
-	if before.info != nil && (d.localBaseline(node.ID) == "" || before.hash != d.localBaseline(node.ID)) {
+	unbaselined := before.info != nil && d.localBaseline(node.ID) == ""
+	if before.info != nil && !unbaselined && before.hash != d.localBaseline(node.ID) {
 		return d.markLocalConflict(node, "local content differs from the synchronized baseline")
 	}
 
@@ -312,6 +385,9 @@ func (d *Downloader) downloadFile(ctx context.Context, node *vfs.Node) (retErr e
 	gotBytes = staged.Size
 	if checked, safe := d.localPathWithin(remotePath); !safe || checked != localPath {
 		return d.markLocalConflict(node, "local folder changed while remote content was downloading")
+	}
+	if unbaselined {
+		return d.adoptMatchingLocal(node, localPath, before, staged, remoteEtag)
 	}
 
 	d.suppress.Store(localPath, true)
@@ -521,6 +597,10 @@ func (d *Downloader) walkAndSync(ctx context.Context, node *vfs.Node, downloaded
 			return nil
 		}
 	}
+	if !d.auth.admit(time.Now()) {
+		atomic.AddInt64(skipped, 1)
+		return nil
+	}
 
 	d.dispatchDownload(ctx, node, wg, func(n *vfs.Node, err error) {
 		if err != nil {
@@ -528,6 +608,7 @@ func (d *Downloader) walkAndSync(ctx context.Context, node *vfs.Node, downloaded
 			return
 		}
 		d.cacheDB.ClearSyncFailure(n.ID, cache.FailureDownload)
+		d.auth.clear()
 		atomic.AddInt64(downloaded, 1)
 	})
 	return nil
@@ -556,6 +637,11 @@ func (d *Downloader) localCopyMatches(nodeID int64, localPath string, info os.Fi
 }
 
 func hashLocalFile(path string) (string, error) {
+	if info, err := os.Stat(path); err != nil {
+		return "", err
+	} else if !info.Mode().IsRegular() {
+		return "", errNotRegular
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -569,6 +655,9 @@ func hashLocalFile(path string) (string, error) {
 }
 
 func (d *Downloader) queueWriteback(inodeID int64, action, remotePath string) bool {
+	if d.root.Lost() != "" {
+		return false
+	}
 	return d.cacheDB.EnqueueWriteback(inodeID, action, remotePath, "") == nil
 }
 
@@ -620,7 +709,7 @@ func (d *Downloader) enqueueLocalUpload(node *vfs.Node, localPath string, info o
 
 func (d *Downloader) RemoveLocal(remotePath string) {
 	localPath, ok := d.localPathWithin(remotePath)
-	if !ok {
+	if !ok || d.root.Lost() != "" {
 		return
 	}
 	fi, err := os.Lstat(localPath)
@@ -738,6 +827,9 @@ func (d *Downloader) requeueKept(chain, kept map[string]bool) {
 }
 
 func (d *Downloader) TrashLocal(remotePath string) error {
+	if reason := d.root.Lost(); reason != "" {
+		return errors.New(reason)
+	}
 	localPath, ok := d.localPathWithin(remotePath)
 	if !ok {
 		return fmt.Errorf("unsafe local path")
@@ -791,6 +883,9 @@ func (d *Downloader) SuppressPath(localPath string, dur time.Duration) {
 }
 
 func (d *Downloader) scanLocalNewFiles() int {
+	if d.root.Lost() != "" {
+		return 0
+	}
 	queued, held := 0, 0
 	filepath.WalkDir(d.syncDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -875,12 +970,17 @@ func (d *Downloader) trackNewLocalFile(remotePath, name string, info os.FileInfo
 }
 
 func (d *Downloader) downloadDue(id int64) bool {
-	return d.cacheDB.TransferWithheld(id, cache.FailureDownload) == nil
+	return d.cacheDB.TransferWithheld(id, cache.FailureDownload) == nil && d.auth.admit(time.Now())
 }
 
 func (d *Downloader) recordDownloadFailure(node *vfs.Node, err error) {
 	if errors.Is(err, errDownloadLocalChanged) || errors.Is(err, errDownloadRemoteChanged) {
 		mlog.Warnf("downloader: inode %d raced a local or remote change (%s)", node.ID, mlog.Cause(err))
+		return
+	}
+	if isAuthFailure(err) {
+		d.auth.trip()
+		mlog.Errorf("downloader: %v; downloads paused", errAuthRefused)
 		return
 	}
 	d.cacheDB.RecordTransferFailure("downloader", node.ID, cache.FailureDownload, err)

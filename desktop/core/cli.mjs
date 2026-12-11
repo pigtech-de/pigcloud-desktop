@@ -4,6 +4,11 @@ import path from 'node:path';
 import os from 'node:os';
 import { SyncError, requireString } from './errors.mjs';
 
+const START_FAILURES = Object.freeze({
+    sync_folder_move_required: 'moveRequired', keys_locked: 'locked', folder_claimed: 'otherAccountFolder',
+    mount_point_in_use: 'mountPointInUse', daemon_not_ready: 'daemonNotReady', daemon_spawn_failed: 'daemonNotReady',
+});
+
 function terminateProcess(child) {
     if (process.platform === 'win32' && child.pid) {
         return new Promise(resolve => {
@@ -129,21 +134,21 @@ export class CliRunner {
 
     async start(pair) {
         const flags = pair.sync_dir ? ['--sync-dir', pair.sync_dir] : [];
-        let moveRequired = false;
+        let failure = null;
         try {
             await this.run(['mn', 'start', '--json', ...flags, '--', pair.remote_path, pair.mount_point], {
                 timeoutMs: 120000,
                 onLine: line => {
                     try {
                         const result = JSON.parse(line);
-                        if (result.success === false && result.code === 'sync_folder_move_required') moveRequired = true;
+                        if (result.success === false && Object.hasOwn(START_FAILURES, result.code)) failure = START_FAILURES[result.code];
                     } catch {
                         return;
                     }
                 },
             });
         } catch (error) {
-            if (moveRequired) throw new SyncError('moveRequired');
+            if (failure) throw new SyncError(failure);
             throw error;
         }
     }

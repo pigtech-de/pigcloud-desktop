@@ -30,51 +30,17 @@ const chunkUploadRetries = 3
 var rateLimitWait = RateLimitDelay
 
 type webUploadResult struct {
-	Success      bool         `json:"success"`
-	Error        string       `json:"error"`
-	ErrorCode    string       `json:"errorCode"`
-	ErrorClass   string       `json:"errorClass"`
-	NodeID       string       `json:"nodeId"`
-	ETag         string       `json:"etag,omitempty"`
-	Storage      StorageState `json:"storage"`
-	RetryAfterMs int          `json:"retryAfterMs"`
-	Raw          []byte       `json:"-"`
+	Success    bool         `json:"success"`
+	Error      string       `json:"error"`
+	ErrorCode  string       `json:"errorCode"`
+	ErrorClass string       `json:"errorClass"`
+	NodeID     string       `json:"nodeId"`
+	ETag       string       `json:"etag,omitempty"`
+	Storage    StorageState `json:"storage"`
+	Raw        []byte       `json:"-"`
 }
-
-type scanPendingError struct {
-	RetryAfter time.Duration
-}
-
-func (e *scanPendingError) Error() string {
-	return "upload accepted, security scan still running"
-}
-
-var scanPendingMaxWait = 15 * time.Minute
-
-var scanPendingDefaultWait = 2 * time.Second
 
 const scanBudgetMaxWaits = 2
-
-func scannerShedWait(err error) (time.Duration, bool) {
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.Code != UploadCodeScannerBusy {
-		return 0, false
-	}
-	if wait := RetryAfterHint(err); wait > 0 {
-		return wait, true
-	}
-	return scanPendingDefaultWait, true
-}
-
-func scanPendingWait(resp *http.Response, result *webUploadResult) time.Duration {
-	if result.RetryAfterMs > 0 {
-		return time.Duration(result.RetryAfterMs) * time.Millisecond
-	}
-	if wait := retryAfterHeader(resp); wait > 0 {
-		return wait
-	}
-	return scanPendingDefaultWait
-}
 
 func (c *Client) setCommonHeaders(req *http.Request) {
 	req.Header.Set(HeaderAPIKey, c.apiKey)
@@ -147,7 +113,6 @@ func newChunkSessionID() (string, error) {
 var webUploadFields = map[string]string{
 	"sealed_key":             "e2ee_sealed_key",
 	"encryption_meta":        "e2ee_encryption_meta",
-	"tee_sealed_key":         "e2ee_tee_sealed_key",
 	"plaintext_hmac":         "e2ee_plaintext_hmac",
 	"e2ee_display_name":      "e2ee_display_name",
 	"e2ee_path_token":        "e2ee_path_token",
@@ -300,7 +265,6 @@ func (c *Client) finalizeChunkedUpload(ctx context.Context, session *webUploadSe
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(scanPendingMaxWait)
 	budgetWaits := 0
 	var result *webUploadResult
 	var status int
@@ -308,26 +272,13 @@ func (c *Client) finalizeChunkedUpload(ctx context.Context, session *webUploadSe
 		result, status, err = withUploadRetryStatus(ctx, func() (*webUploadResult, int, error) {
 			return c.postUploadForm(ctx, session, body, contentType, nil)
 		})
-		wait, waiting := time.Duration(0), false
-		var pending *scanPendingError
-		if errors.As(err, &pending) {
-			wait, waiting = pending.RetryAfter, true
-		} else if budget, spent := ScanBudgetWait(err); spent && !c.parkScanBudget && budgetWaits < scanBudgetMaxWaits && (c.waitOutScanBudget || budget <= scanPendingMaxWait) {
-			budgetWaits++
-			wait, waiting = budget, true
-			deadline = deadline.Add(budget)
-		} else {
-			wait, waiting = scannerShedWait(err)
-		}
-		if !waiting {
+		budget, spent := ScanBudgetWait(err)
+		if !spent || c.parkScanBudget || budgetWaits >= scanBudgetMaxWaits || (!c.waitOutScanBudget && RateLimitExceedsInlineWait(budget)) {
 			break
 		}
-		if time.Now().After(deadline) {
-			err = &RequestError{Kind: KindTransient, StatusCode: status, Err: fmt.Errorf("security scan did not finish within %s", scanPendingMaxWait)}
-			break
-		}
+		budgetWaits++
 		select {
-		case <-time.After(wait):
+		case <-time.After(budget):
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -413,9 +364,6 @@ func (c *Client) postUploadForm(ctx context.Context, session *webUploadSession, 
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return nil, resp.StatusCode, statusError(resp, rejectionError(resp.StatusCode, respBody))
 	}
-	if resp.StatusCode == http.StatusAccepted && result.ErrorCode == UploadCodeScanPending {
-		return nil, resp.StatusCode, &scanPendingError{RetryAfter: scanPendingWait(resp, &result)}
-	}
 	if !result.Success {
 		message := result.Error
 		if message == "" {
@@ -488,9 +436,6 @@ func withUploadRetryStatus(ctx context.Context, fn func() (*webUploadResult, int
 			return result, status, nil
 		}
 		if attempt >= chunkUploadRetries-1 {
-			return nil, status, err
-		}
-		if _, shed := scannerShedWait(err); shed {
 			return nil, status, err
 		}
 		if _, spent := ScanBudgetWait(err); spent {

@@ -4,6 +4,14 @@ import {IPC_PREFIX, requireTrustedSender, requireObject} from './host-policy.mjs
 
 export const NATIVE_FAILURE = '__pigcloudNativeFailure';
 
+export function pageSnapshot(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const {hostOnly, ...rest} = value;
+    const status = pageSnapshot(value.status);
+    if (hostOnly === undefined && status === value.status) return value;
+    return status === undefined ? rest : {...rest, status};
+}
+
 export function registerSyncIpc({ipcMain, contents, engine, dialog, window, capabilities, openCloud, openUpdates, openAccountSettings, login, loginCli, cancelLoginCli, shell, updates, reportAppearance, currentAppearance = () => null, t = key => key, inspectPath = realpath, inspectStat = stat}) {
     const channels = [];
     const folders = new Set();
@@ -15,7 +23,7 @@ export function registerSyncIpc({ipcMain, contents, engine, dialog, window, capa
         ipcMain.handle(channel, async (event, value) => {
             guard(event);
             try {
-                return await operation(value, event);
+                return pageSnapshot(await operation(value, event));
             } catch (error) {
                 if (typeof error?.code === 'string' && /^[A-Za-z]{1,40}$/u.test(error.code)) return {[NATIVE_FAILURE]: error.code};
                 throw error;
@@ -31,6 +39,7 @@ export function registerSyncIpc({ipcMain, contents, engine, dialog, window, capa
         start: ['pairId'], stop: ['pairId'], unlock: ['password'], files: ['pairId'],
         activity: ['pairId'], conflicts: ['pairId'], resolve: ['pairId', 'path', 'choice'],
         retry: ['pairId', 'path'], flush: ['pairId'], release: ['pairId', 'choice'],
+        confirm: ['pairId'],
     };
     for (const [name, shape] of Object.entries(shapes)) {
         add(name, value => engine[name](requireObject(value ?? {}, shape)));
@@ -109,8 +118,8 @@ export function registerSyncIpc({ipcMain, contents, engine, dialog, window, capa
     add('login', () => login());
     add('loginCli', value => loginCli({replace: requireObject(value ?? {}, ['replace']).replace === true}));
     add('cancelLoginCli', () => cancelLoginCli());
-    return () => {
+    return Object.assign(() => {
         folders.clear();
         for (const channel of channels) ipcMain.removeHandler(channel);
-    };
+    }, {pickerOpen: () => picker !== null});
 }

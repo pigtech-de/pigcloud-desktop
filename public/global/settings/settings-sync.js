@@ -2,7 +2,7 @@ window.PigcloudSettingsSync = (() => {
     "use strict";
 
     const EVT = window.PigcloudConstants.EVT;
-    const SILENT_ACTIONS = new Set(["check-updates", "install-update", "updates", "cloud", "open-folder"]);
+    const SILENT_ACTIONS = new Set(["check-updates", "install-update", "download-update", "updates", "cloud", "open-folder"]);
     const instances = new WeakMap();
     const tr = (key, replacements) => window.t(key, replacements);
     function displayPath(value) {
@@ -85,6 +85,7 @@ window.PigcloudSettingsSync = (() => {
     const CAMERA_ROLL_METHODS = ["status", "enrolBegin", "enrolAwait", "enrolCancel", "revoke", "setUploadEnabled"];
     const CAMERA_ROLL_UNREACHABLE_REASONS = new Set(["unreachable", "server_error", "rate_limited", "malformed"]);
     const CAMERA_ROLL_CONSENT = ["syncCameraRollConsentScope", "syncCameraRollConsentDuration", "syncCameraRollConsentStored", "syncCameraRollConsentLock", "syncCameraRollConsentOneWay"];
+    const CAMERA_ROLL_CONSENT_IOS = ["syncCameraRollIosConsentScope", "syncCameraRollIosConsentDuration", "syncCameraRollIosConsentStored", "syncCameraRollIosConsentLock", "syncCameraRollConsentOneWay"];
     const CAMERA_ROLL_SHED_REASONS = new Set(["shed"]);
     const CAMERA_ROLL_PAUSE_KEYS = {daily_limit: "syncCameraRollDailyLimit", needs_foreground: "syncCameraRollNeedsForeground"};
     function clockTime(ms) {
@@ -156,6 +157,10 @@ window.PigcloudSettingsSync = (() => {
         const overlay = panel.closest("#settings-page");
         const webAccount = panel.hasAttribute("data-sync-account-owner");
         let expectedOwner = panel.dataset.syncAccountOwner || "";
+        const signOutPending = window.PigcloudAppLock?.signOutPending?.() === true;
+        const cameraRollSignedIn = hasCameraRoll && webAccount && expectedOwner && !signOutPending && typeof cameraRoll.signIn === "function"
+            ? Promise.resolve().then(() => cameraRoll.signIn({endpoint: window.location.origin + "/cloud/actions.php", account: expectedOwner})).catch(() => null)
+            : Promise.resolve(null);
         let ownerRefreshing = false;
         let ownerRefreshFailed = false;
         let ownerRequest = 0;
@@ -249,7 +254,7 @@ window.PigcloudSettingsSync = (() => {
         updateState.setAttribute("aria-live", "polite");
         updateState.hidden = true;
         if (typeof engine.checkUpdates === "function") engineControls.append(button("syncCheckUpdates", "check-updates", "fa-rotate"));
-        if (typeof engine.installUpdate === "function") engineControls.append(button("syncRestartUpdate", "install-update", "fa-power-off"));
+        if (typeof engine.installUpdate === "function") engineControls.append(button("desktopNativeUpdateDownload", "download-update", "fa-download"), button("syncRestartUpdate", "install-update", "fa-power-off"));
         if (typeof engine.openUpdates === "function") engineControls.append(button("syncUpdates", "updates", "fa-download"));
         engineSection.append(cli, updateState, engineControls);
         const detailsSection = section("syncDetailsTitle");
@@ -290,7 +295,9 @@ window.PigcloudSettingsSync = (() => {
         }
         const cameraRollSection = section("syncCameraRollTitle", "fa-images");
         const cameraRollConsent = element("div", "account-security-item stack-sm");
-        for (const key of CAMERA_ROLL_CONSENT) {
+        const knowsCloud = typeof cameraRoll?.importKnownTags === "function";
+        const consentKeys = capabilities?.os === "ios" ? CAMERA_ROLL_CONSENT_IOS : CAMERA_ROLL_CONSENT;
+        for (const key of knowsCloud ? [...consentKeys, "syncCameraRollConsentKnown"] : consentKeys) {
             const line = element("p", "text-small text-muted");
             line.append(label(key));
             cameraRollConsent.append(line);
@@ -312,6 +319,9 @@ window.PigcloudSettingsSync = (() => {
         cameraRollPartial.id = "sync-camera-roll-partial";
         const cameraRollCounts = element("p", "text-small text-muted");
         cameraRollCounts.id = "sync-camera-roll-counts";
+        const cameraRollAdopted = element("p", "text-small text-muted");
+        cameraRollAdopted.id = "sync-camera-roll-adopted";
+        cameraRollAdopted.hidden = true;
         const cameraRollEta = element("p", "text-small text-muted");
         cameraRollEta.id = "sync-camera-roll-eta";
         cameraRollEta.hidden = true;
@@ -324,6 +334,7 @@ window.PigcloudSettingsSync = (() => {
             ...(typeof cameraRoll?.requestMediaAccess === "function" ? [button("syncCameraRollAllowAccess", "camera-roll-access", "fa-images")] : []),
             button("syncCameraRollCancel", "cancel-camera-roll", "fa-xmark"),
             button("syncCameraRollRevoke", "revoke-camera-roll", "fa-trash-can"),
+            ...(typeof cameraRoll?.signOut === "function" ? [button("syncCameraRollPauseOther", "pause-other-camera-roll", "fa-pause")] : []),
         );
         cameraRollSection.append(
             cameraRollConsent,
@@ -333,6 +344,7 @@ window.PigcloudSettingsSync = (() => {
             cameraRollQueue,
             cameraRollPartial,
             cameraRollCounts,
+            cameraRollAdopted,
             cameraRollEta,
             cameraRollStep,
             cameraRollIssue,
@@ -423,8 +435,11 @@ window.PigcloudSettingsSync = (() => {
                 feedLists[kind].replaceChildren();
             }
         }
+        function signInRefused() {
+            return !!snapshot?.pairs?.some(pair => pair.status?.authRefused);
+        }
         function permittedWhileBlocked(action, pairId) {
-            return ["refresh", "connect", "cancel-connect", "login", "cloud", "updates", "check-updates", "install-update", "pick-cli", "reset-cli"].includes(action) || (action === "stop" && !pairId);
+            return ["refresh", "connect", "cancel-connect", "login", "cloud", "updates", "check-updates", "install-update", "download-update", "pick-cli", "reset-cli"].includes(action) || (action === "stop" && !pairId);
         }
         function activityTime(timestamp) {
             if (!Number.isFinite(timestamp)) return "";
@@ -440,7 +455,7 @@ window.PigcloudSettingsSync = (() => {
                 if (control.dataset.path) control.disabled ||= busyPaths.has(pathKey(control.dataset.pairId, control.dataset.path));
                 if (editorSection.contains(control)) control.disabled ||= !editor || editor.epoch !== epoch;
                 if (["start", "unlock"].includes(action)) control.disabled ||= settings?.cliAvailable === false;
-                if (action === "install-update") control.disabled ||= updateInfo?.state === "installing";
+                if (action === "install-update" || action === "download-update") control.disabled ||= updateInfo?.state === "installing";
                 if (identityBlocked) control.disabled ||= !permittedWhileBlocked(action, control.dataset.pairId);
             }
             for (const entry of feedLists.conflicts.children) {
@@ -510,7 +525,7 @@ window.PigcloudSettingsSync = (() => {
         }
         function renderPairs() {
             const pairs = settings?.pairs || [];
-            const renderKey = JSON.stringify([pairs, snapshot?.pairs?.map(pair => ({id: pair.id, state: pair.state, error: pair.error, pending: pair.status?.pendingCount, failed: pair.status?.failedCount, downloads: pair.status?.failedDownloadCount, deferred: pair.status?.deferredCount, due: pair.status?.nextDueSeconds, online: pair.status?.online, watcher: pair.status?.watcherError || pair.status?.watcherDegraded, held: pair.status?.massDeleteHeld})), tr("syncStart")]);
+            const renderKey = JSON.stringify([pairs, snapshot?.pairs?.map(pair => ({id: pair.id, state: pair.state, error: pair.error, pending: pair.status?.pendingCount, failed: pair.status?.failedCount, downloads: pair.status?.failedDownloadCount, deferred: pair.status?.deferredCount, due: pair.status?.nextDueSeconds, online: pair.status?.online, watcher: pair.status?.watcherError || pair.status?.watcherDegraded, held: pair.status?.massDeleteHeld, rootLost: pair.status?.rootLost, authRefused: pair.status?.authRefused, holdError: pair.status?.holdError})), tr("syncStart")]);
             if (pairRenderKey === renderKey) {
                 if (pairSelect) pairSelect.value = selection;
                 updateDisabled();
@@ -532,7 +547,7 @@ window.PigcloudSettingsSync = (() => {
                     failed: (pairState.status.failedCount || 0) + (pairState.status.failedDownloadCount || 0),
                     deferred: pairState.status.deferredCount || 0,
                 } : null;
-                const settled = pairState?.state === "running" && counts && !counts.pending && !counts.failed && !counts.deferred && pairState.status.online !== false && !pairState.status.watcherDegraded && !(pairState.status.massDeleteHeld > 0);
+                const settled = pairState?.state === "running" && counts && !counts.pending && !counts.failed && !counts.deferred && pairState.status.online !== false && !pairState.status.watcherDegraded && !(pairState.status.massDeleteHeld > 0) && !pairState.status.rootLost && !pairState.status.authRefused && !pairState.status.holdError;
                 entry.append(element("p", stateTone(pairState?.state), settled ? tr("syncUpToDate") : stateLabel(pairState?.state)));
                 if (pairState?.error) entry.append(element("p", "field-status status-error", detailText(pairState.error)));
                 if (counts && !settled) {
@@ -540,6 +555,19 @@ window.PigcloudSettingsSync = (() => {
                         entry.append(element("p", counts.failed ? "field-status status-warning" : "field-status status-idle", tr("syncCounts", counts)));
                     }
                     if (pairState.status.online === false) entry.append(element("p", "field-status status-warning", tr("syncOffline")));
+                    if (pairState.status.authRefused) entry.append(element("p", "field-status status-warning", tr("syncAuthRefused")));
+                    if (pairState.status.holdError) entry.append(element("p", "field-status status-error", tr("syncDeletesHoldFailed")));
+                    if (pairState.status.rootLost) {
+                        entry.append(element("p", "field-status status-warning", tr("syncRootLost")));
+                        const lost = element("div", "account-security-actions");
+                        for (const [key, action, icon] of [["syncRootConfirm", "confirm", "fa-check"], ["syncRemove", "remove", "fa-trash-can"]]) {
+                            if (action === "confirm" && typeof engine.confirm !== "function") continue;
+                            const control = button(key, action, icon);
+                            control.dataset.pairId = pair.id;
+                            lost.append(control);
+                        }
+                        entry.append(lost);
+                    }
                     if (pairState.status.watcherDegraded) entry.append(element("p", "field-status status-warning", tr(pairState.status.watcherError === "watch_limit" ? "syncWatcherLimit" : "syncWatcherFailed")));
                     if (pairState.status.massDeleteHeld > 0 && typeof engine.release === "function") {
                         entry.append(element("p", "field-status status-warning", tr("syncDeletesHeld", {count: pairState.status.massDeleteHeld})));
@@ -594,7 +622,7 @@ window.PigcloudSettingsSync = (() => {
         }
         function cameraRollForeign() {
             return webAccount && !!cameraRollSnapshot?.enrolled
-                && (ownerRefreshing || ownerRefreshFailed || (cameraRollSnapshot.account || "") !== expectedOwner);
+                && (ownerRefreshing || ownerRefreshFailed || cameraRollSnapshot.otherAccount === true || (cameraRollSnapshot.account || "") !== expectedOwner);
         }
         function renderCameraRoll() {
             if (!hasCameraRoll) return;
@@ -602,17 +630,20 @@ window.PigcloudSettingsSync = (() => {
             const foreign = cameraRollForeign();
             const on = enrolled && !!cameraRollSnapshot?.uploadEnabled;
             const reenrolNeeded = !enrolled && cameraRollSnapshot?.state === "reenrolNeeded";
-            const paused = on && cameraRollSnapshot?.state === "paused";
-            const unreachable = paused && CAMERA_ROLL_UNREACHABLE_REASONS.has(cameraRollSnapshot?.pauseReason || "unreachable");
+            const signedOut = enrolled && cameraRollSnapshot?.state === "signedOut";
+            const paused = on && (signedOut || cameraRollSnapshot?.state === "paused");
+            const unreachable = paused && !signedOut && CAMERA_ROLL_UNREACHABLE_REASONS.has(cameraRollSnapshot?.pauseReason || "unreachable");
             cameraRollToggle.input.checked = on;
             cameraRollToggle.input.disabled = cameraRollBusy || foreign;
             cameraRollStatus.textContent = cameraRollSnapshot === null ? tr("syncLoading")
+                : foreign && signedOut ? tr("syncCameraRollOtherAccountPaused")
                 : foreign ? tr("syncCameraRollOtherAccount")
                 : reenrolNeeded ? tr("syncCameraRollReenrol")
+                : signedOut ? tr("syncCameraRollSignedOut")
                 : unreachable ? tr("syncCameraRollUnreachable")
                 : paused ? tr("syncCameraRollConfirming")
                 : on ? tr("syncCameraRollEnrolled") : enrolled ? tr("syncCameraRollPaused") : tr("syncCameraRollOff");
-            cameraRollStatus.className = "field-status " + (foreign ? "status-warning" : reenrolNeeded ? "status-error" : paused ? "status-checking" : on ? "status-valid" : "status-idle");
+            cameraRollStatus.className = "field-status " + (foreign ? "status-warning" : reenrolNeeded ? "status-error" : signedOut ? "status-idle" : paused ? "status-checking" : on ? "status-valid" : "status-idle");
             cameraRollStep.textContent = cameraRollStepKey ? tr(cameraRollStepKey) : "";
             cameraRollStep.hidden = !cameraRollStepKey;
             cameraRollIssue.textContent = cameraRollIssueKey ? tr(cameraRollIssueKey) : "";
@@ -621,6 +652,11 @@ window.PigcloudSettingsSync = (() => {
             const revoke = cameraRollSection.querySelector('[data-sync-action="revoke-camera-roll"]');
             revoke.hidden = !enrolled;
             revoke.disabled = cameraRollBusy || foreign;
+            const pauseOther = cameraRollSection.querySelector('[data-sync-action="pause-other-camera-roll"]');
+            if (pauseOther) {
+                pauseOther.hidden = !foreign || signedOut || ownerRefreshing;
+                pauseOther.disabled = cameraRollBusy;
+            }
 
             const activity = on && hasQueue ? cameraRollActivity(cameraRollSnapshot) : null;
             cameraRollQueue.hidden = !activity || paused;
@@ -631,7 +667,7 @@ window.PigcloudSettingsSync = (() => {
             cameraRollEta.hidden = !estimate;
             cameraRollEta.textContent = estimate ? tr(estimate.key, estimate.replacements) : "";
             cameraRollPartial.hidden = !(on && cameraRollSnapshot?.access === "partial");
-            cameraRollPartial.textContent = cameraRollPartial.hidden ? "" : tr("syncCameraRollPartial");
+            cameraRollPartial.textContent = cameraRollPartial.hidden ? "" : tr(capabilities?.os === "ios" ? "syncCameraRollIosPartial" : "syncCameraRollPartial");
             const counts = cameraRollSnapshot?.counts;
             cameraRollCounts.hidden = !(on && hasQueue && counts);
             cameraRollCounts.textContent = cameraRollCounts.hidden ? "" : tr("syncCameraRollCounts", {
@@ -639,12 +675,15 @@ window.PigcloudSettingsSync = (() => {
                 uploaded: Number(counts.uploaded) || 0,
                 failed: Number(counts.failed) || 0,
             });
+            const adopted = Number(cameraRollSnapshot?.adopted) || 0;
+            cameraRollAdopted.hidden = !(on && hasQueue && adopted > 0);
+            cameraRollAdopted.textContent = cameraRollAdopted.hidden ? "" : tr("syncCameraRollAdopted", {count: adopted});
             cameraRollCharging.wrapper.hidden = !enrolled;
             cameraRollCharging.input.checked = !!cameraRollSnapshot?.requiresCharging;
             cameraRollCharging.input.disabled = cameraRollBusy || foreign;
             const backUp = cameraRollSection.querySelector('[data-sync-action="back-up-camera-roll"]');
             if (backUp) {
-                backUp.hidden = !on;
+                backUp.hidden = !on || signedOut;
                 backUp.disabled = cameraRollBusy || foreign;
             }
             const access = cameraRollSection.querySelector('[data-sync-action="camera-roll-access"]');
@@ -655,8 +694,9 @@ window.PigcloudSettingsSync = (() => {
         }
         async function refreshCameraRoll() {
             if (!hasCameraRoll) return;
+            await cameraRollSignedIn;
             try {
-                cameraRollSnapshot = await cameraRoll.status();
+                cameraRollSnapshot = await cameraRoll.status({account: expectedOwner});
             } catch {
                 cameraRollSnapshot = {enrolled: false, uploadEnabled: false};
                 cameraRollIssueKey = "syncCameraRollFailed";
@@ -698,12 +738,40 @@ window.PigcloudSettingsSync = (() => {
 
             const approved = await window.PigcloudCsrf.postJsonResult("/cloud/actions.php?action=device-approve", {code: begun.userCode, sealed_key: sealedB64});
             if (!approved.ok || approved.data?.success !== true) return "syncCameraRollFailed";
-            const stored = await cameraRoll.enrolAwait({
-                endpoint,
-                account: owner,
-                timeoutSeconds: begun.expiresIn || 900,
-            });
-            return stored?.enrolled ? "" : "syncCameraRollFailed";
+            let stored;
+            try {
+                stored = await cameraRoll.enrolAwait({
+                    endpoint,
+                    account: owner,
+                    timeoutSeconds: begun.expiresIn || 900,
+                });
+            } catch (err) {
+                if (err?.message === "declined" || err?.code === "declined") return "syncCameraRollCancelled";
+                throw err;
+            }
+            if (!stored?.enrolled) return "syncCameraRollFailed";
+            if (knowsCloud) {
+                cameraRollStepKey = "syncCameraRollMatching";
+                renderCameraRoll();
+                await importKnownTags(stored.account || owner);
+            }
+            return "";
+        }
+        async function importKnownTags(account) {
+            let after = null;
+            let complete = false;
+            try {
+                while (!complete) {
+                    const page = await window.PigcloudCsrf.postJsonResult("/cloud/actions.php?action=account-content-tags", after ? {after} : {});
+                    if (!page.ok || page.data?.success !== true || !Array.isArray(page.data.tags)) break;
+                    after = typeof page.data.next === "string" && page.data.next ? page.data.next : null;
+                    await cameraRoll.importKnownTags({account, tags: page.data.tags, done: !after});
+                    complete = !after;
+                }
+            } catch {
+                complete = false;
+            }
+            if (!complete) await cameraRoll.importKnownTags({account, tags: [], done: true}).catch(() => null);
         }
         async function revokeCameraRoll() {
             const identifier = cameraRollSnapshot?.apiKeyId || "";
@@ -723,6 +791,17 @@ window.PigcloudSettingsSync = (() => {
                 cameraRollStepKey = "";
                 cameraRollIssueKey = "syncCameraRollCancelled";
                 renderCameraRoll();
+                return;
+            }
+            if (name === "pause-other-camera-roll") {
+                if (cameraRollBusy || !cameraRollForeign()) return;
+                cameraRollBusy = true;
+                cameraRollIssueKey = "";
+                renderCameraRoll();
+                try { await cameraRoll.signOut(); }
+                catch { cameraRollIssueKey = "syncCameraRollActionFailed"; }
+                finally { cameraRollBusy = false; }
+                await refreshCameraRoll();
                 return;
             }
             if (cameraRollBusy || cameraRollForeign()) return;
@@ -794,7 +873,7 @@ window.PigcloudSettingsSync = (() => {
             notice.hidden = !notice.textContent;
             cli.textContent = identityBlocked ? "" : settings?.cliAvailable ? tr("syncCliDetected", {path: settings.cliPath || "pc"}) : tr("syncMissingCli");
             const connect = controls.querySelector('[data-sync-action="connect"]');
-            if (connect) connect.hidden = !accountMismatch && snapshot?.state !== "notConfigured";
+            if (connect) connect.hidden = !accountMismatch && snapshot?.state !== "notConfigured" && !signInRefused();
             const locked = snapshot?.state === "locked";
             const needsConnection = accountMismatch || snapshot?.state === "notConfigured";
             const running = ["running", "starting", "stopping"].includes(snapshot?.state) || snapshot?.pairs?.some(pair => ["running", "starting", "stopping"].includes(pair.state));
@@ -811,6 +890,8 @@ window.PigcloudSettingsSync = (() => {
                 : updateInfo?.state === "ready" ? "status-valid" : "status-idle");
             const restart = engineControls.querySelector('[data-sync-action="install-update"]');
             if (restart) restart.hidden = !updateInfo?.downloaded || !updateInfo.installable;
+            const download = engineControls.querySelector('[data-sync-action="download-update"]');
+            if (download) download.hidden = updateInfo?.state !== "available" || !updateInfo.installable || !!updateInfo.downloaded || !!updateInfo.waiting;
             if (identityBlocked) { updateDisabled(); return; }
             if (!editing && settings) {
                 poll.input.value = String(settings.pollInterval);
@@ -982,7 +1063,7 @@ window.PigcloudSettingsSync = (() => {
             const name = control.dataset.syncAction;
             const pairId = control.dataset.pairId;
             if (name === "menu") return;
-            if (["cancel-camera-roll", "revoke-camera-roll", "back-up-camera-roll", "camera-roll-access"].includes(name)) {
+            if (["cancel-camera-roll", "revoke-camera-roll", "back-up-camera-roll", "camera-roll-access", "pause-other-camera-roll"].includes(name)) {
                 await cameraRollAction(name);
                 return;
             }
@@ -1049,6 +1130,10 @@ window.PigcloudSettingsSync = (() => {
                     const confirmed = await window.PigcloudDialogManager.confirm(tr(deleting ? "syncDeletesConfirm" : "syncDeletesRestore"), tr(deleting ? "syncDeletesConfirmText" : "syncDeletesRestoreText", {path: displayPath(pair.mountPoint)}), {danger: deleting});
                     if (!confirmed || !current(captured)) return;
                 }
+                if (name === "confirm") {
+                    const confirmed = await window.PigcloudDialogManager.confirm(tr("syncRootConfirm"), tr("syncRootConfirmText", {path: displayPath(pair.mountPoint)}), {danger: true});
+                    if (!confirmed || !current(captured)) return;
+                }
                 if (name === "browse") {
                     const target = editor;
                     const picked = await engine.pickFolder();
@@ -1072,7 +1157,7 @@ window.PigcloudSettingsSync = (() => {
                     try { await engine.unlock({password: answer.password}); } finally { answer.password = ""; }
                     if (current(captured)) message("syncActionDone");
                 } else {
-                    const methods = {"pick-cli": "pickCli", "reset-cli": "resetCli", "open-folder": "openFolder", cloud: "openCloud", updates: "openUpdates", "check-updates": "checkUpdates", "install-update": "installUpdate", login: "login", connect: "loginCli"};
+                    const methods = {"pick-cli": "pickCli", "reset-cli": "resetCli", "open-folder": "openFolder", cloud: "openCloud", updates: "openUpdates", "check-updates": "checkUpdates", "install-update": "installUpdate", "download-update": "installUpdate", login: "login", connect: "loginCli"};
                     const method = methods[name] || name;
                     const args = pairId ? {pairId} : {};
                     if (path) args.path = path;
@@ -1082,7 +1167,7 @@ window.PigcloudSettingsSync = (() => {
                             const confirmed = await window.PigcloudDialogManager.confirm(tr("syncConnect"), tr("syncConnectReplaceConfirm"), {danger: true});
                             if (!confirmed || !current(captured)) return;
                         }
-                        args.replace = accountMismatch || snapshot?.state === "notConfigured";
+                        args.replace = accountMismatch || snapshot?.state === "notConfigured" || signInRefused();
                     }
                     const result = await engine[method](args);
                     if (result?.success === false || result?.ok === false) throw new Error("Action failed");
@@ -1199,8 +1284,15 @@ window.PigcloudSettingsSync = (() => {
         return controller;
     }
 
+    function pauseCameraRollForSignOut() {
+        const cameraRoll = window.Capacitor?.Plugins?.CameraRoll;
+        if (typeof cameraRoll?.signOut !== "function") return Promise.resolve();
+        const paused = Promise.resolve().then(() => cameraRoll.signOut()).catch(() => null);
+        return Promise.race([paused, new Promise(resolve => { window.setTimeout(resolve, 1500); })]);
+    }
+
     const panel = document.getElementById("settings-panel-sync");
     const tab = document.getElementById("settings-tab-sync");
     const ready = panel && tab ? mount({panel, tab}).catch(error => { console.warn("Sync panel initialization failed:", error); return null; }) : Promise.resolve(null);
-    return {mount, ready};
+    return {mount, ready, pauseCameraRollForSignOut};
 })();

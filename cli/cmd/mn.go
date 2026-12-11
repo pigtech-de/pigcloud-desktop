@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -185,9 +186,9 @@ var mnRetryCmd = &cobra.Command{
 	Long: `Clear the give-up flag on files whose upload or download failed for good and
 try them again.
 
-Use it after fixing the cause: freeing quota, friending the collaborator whose
-upload landed in your folder, or waiting out a scanner outage. Without a path it
-retries every failed file in the mount; with one it retries that file only.`,
+Use it after fixing the cause: freeing quota or friending the collaborator whose
+upload landed in your folder. Without a path it retries every failed file in the
+mount; with one it retries that file only.`,
 	Example: `pc mn retry
 pc mn retry Docs/report.pdf`,
 	Args: cobra.MaximumNArgs(1),
@@ -449,18 +450,38 @@ func printMountLogHint(logPath string) {
 	}
 }
 
+const (
+	startKeysLocked      = "keys_locked"
+	startFolderClaimed   = "folder_claimed"
+	startMountPointInUse = "mount_point_in_use"
+	startDaemonNotReady  = "daemon_not_ready"
+	startDaemonSpawn     = "daemon_spawn_failed"
+	startUnknown         = "unknown"
+)
+
+func startError(message, code string) {
+	output.PrintErrorDetail(message, output.ErrorDetail{Code: code})
+}
+
+func claimCode(syncDir, ownerID string) string {
+	if owner := mount.SyncDirOwner(syncDir); owner != "" && owner != ownerID {
+		return startFolderClaimed
+	}
+	return startUnknown
+}
+
 func runMountStart(remotePath, mountPoint string) {
 	cmdutil.RequireLogin(ExitWithError)
 
 	mode := resolveMode()
 	if mnSyncDir != "" {
 		if mode != mount.ModeSync {
-			output.PrintError("--sync-dir requires sync mode")
+			startError("--sync-dir requires sync mode", startUnknown)
 			ExitWithError()
 			return
 		}
 		if err := validateDirectSyncDir(mnSyncDir, mountPoint); err != nil {
-			output.PrintError(err.Error())
+			startError(err.Error(), startUnknown)
 			ExitWithError()
 			return
 		}
@@ -468,11 +489,11 @@ func runMountStart(remotePath, mountPoint string) {
 
 	if mode == mount.ModeVirtual {
 		if !mount.IsWinFspInstalled() {
-			output.PrintError(mount.WinFspInstallHint())
+			startError(mount.WinFspInstallHint(), startUnknown)
 			ExitWithError()
 		}
 		if runtime.GOOS != "windows" && !mount.IsFuseAvailable() {
-			output.PrintError(mount.FuseInstallHint())
+			startError(mount.FuseInstallHint(), startUnknown)
 			ExitWithError()
 		}
 	}
@@ -509,25 +530,25 @@ func runMountStart(remotePath, mountPoint string) {
 
 	for _, m := range ownedMounts() {
 		if m.MountPoint == mountPoint && !sameRemote(m.RemotePath, remotePath) && mount.IsMountReachable(m) {
-			output.PrintError(fmt.Sprintf("Mount point %s is already in use for %s. Run 'pc mn stop %s' first.", mountPoint, displayRemote(m.RemotePath), displayRemote(m.RemotePath)))
+			startError(fmt.Sprintf("Mount point %s is already in use for %s. Run 'pc mn stop %s' first.", mountPoint, displayRemote(m.RemotePath), displayRemote(m.RemotePath)), startMountPointInUse)
 			ExitWithError()
 		}
 	}
 
 	if !agent.IsRunning() {
-		output.PrintError("Keys are locked. Run 'pc uk' first.")
+		startError("Keys are locked. Run 'pc uk' first.", startKeysLocked)
 		ExitWithError()
 	}
 
 	keys := agent.RequestKeys()
 	if keys == nil {
-		output.PrintError("Failed to retrieve keys from agent")
+		startError("Failed to retrieve keys from agent", startKeysLocked)
 		ExitWithError()
 	}
 
 	cacheSizeBytes, err := cache.ParseCacheSize(mnCacheSize)
 	if err != nil {
-		output.PrintError("Invalid cache size: " + err.Error())
+		startError("Invalid cache size: "+err.Error(), startUnknown)
 		ExitWithError()
 	}
 
@@ -536,7 +557,11 @@ func runMountStart(remotePath, mountPoint string) {
 		syncPaths := mount.LoadSyncPaths()
 		if mnSyncDir != "" {
 			if err := configureDirectSyncDir(syncPaths, ownerID, remotePath, mnSyncDir, mountPoint); err != nil {
-				reportDirectSyncError(err)
+				if errors.Is(err, errSyncFolderMoveRequired) {
+					reportDirectSyncError(err)
+				} else {
+					startError(err.Error(), claimCode(mnSyncDir, ownerID))
+				}
 				ExitWithError()
 				return
 			}
@@ -546,7 +571,7 @@ func runMountStart(remotePath, mountPoint string) {
 		}
 		syncDir := syncPaths.GetSyncDir(ownerID, remotePath)
 		if err := mount.ClaimSyncDir(syncDir, ownerID); err != nil {
-			output.PrintError(err.Error() + ". Pick a different folder (custom path prompt on next start) or move it away, then retry.")
+			startError(err.Error()+". Pick a different folder (custom path prompt on next start) or move it away, then retry.", claimCode(syncDir, ownerID))
 			ExitWithError()
 		}
 	}
@@ -571,7 +596,7 @@ func runMountStart(remotePath, mountPoint string) {
 
 	if err := spawn.Background(remotePath, mountPoint, spawnKeys,
 		cacheSizeBytes, mnPollInterval, mode, mnReadOnly, mnLogLevel); err != nil {
-		output.PrintError("Failed to start mount daemon: " + err.Error() + " (log: " + logPath + ")")
+		startError("Failed to start mount daemon: "+err.Error()+" (log: "+logPath+")", startDaemonSpawn)
 		printMountLogHint(logPath)
 		ExitWithError()
 	}
@@ -586,7 +611,7 @@ func runMountStart(remotePath, mountPoint string) {
 	}
 
 	if !ready {
-		output.PrintError("Mount daemon failed to start; the cause is in the daemon log: " + logPath)
+		startError("Mount daemon failed to start; the cause is in the daemon log: "+logPath, startDaemonNotReady)
 		printMountLogHint(logPath)
 		ExitWithError()
 	}

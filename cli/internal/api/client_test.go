@@ -250,11 +250,23 @@ func TestDropAPIKeyOnHostChange(t *testing.T) {
 	}
 }
 
+func TestARedirectToHTTPDropsTheKey(t *testing.T) {
+	from, _ := http.NewRequest("GET", "https://a.test/cloud/actions.php", nil)
+	next, _ := http.NewRequest("GET", "http://a.test/cloud/actions.php", nil)
+	next.Header.Set(HeaderAPIKey, "secret")
+	if err := dropAPIKeyOnHostChange(next, []*http.Request{from}); err != nil {
+		t.Fatalf("downgrade: %v", err)
+	}
+	if next.Header.Get(HeaderAPIKey) != "" {
+		t.Error("the API key followed a redirect to http on the same host")
+	}
+}
+
 func TestRedirectStripsKeyCrossHostOnly(t *testing.T) {
 	var mu sync.Mutex
 	got := map[string]string{}
 
-	inner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inner := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		got["cross"] = r.Header.Get(HeaderAPIKey)
 		mu.Unlock()
@@ -262,7 +274,7 @@ func TestRedirectStripsKeyCrossHostOnly(t *testing.T) {
 	}))
 	t.Cleanup(inner.Close)
 
-	outer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	outer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/hop"):
 			http.Redirect(w, r, inner.URL+"/land", http.StatusTemporaryRedirect)

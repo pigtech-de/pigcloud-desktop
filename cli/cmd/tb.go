@@ -21,8 +21,8 @@ var tbCmd = &cobra.Command{
 	Use:     "tb",
 	GroupID: GroupFiles,
 	Aliases: []string{"trash"},
-	Short:   "Manage recycling bin",
-	Long: `Show all items in the recycling bin.
+	Short:   "Manage trash",
+	Long: `Show all items in the trash.
 
 Use 'rs <node-id>' to restore items or 'tb empty' to empty the bin.`,
 	Example: `pc tb                    # List trash contents
@@ -36,7 +36,7 @@ pc tb empty              # Empty the bin`,
 
 var tbEmptyCmd = &cobra.Command{
 	Use:   "empty",
-	Short: "Permanently delete all items in the recycling bin",
+	Short: "Permanently delete all items in the trash",
 	Args:  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		runEmptyTrash()
@@ -45,7 +45,7 @@ var tbEmptyCmd = &cobra.Command{
 
 var tbListCmd = &cobra.Command{
 	Use:   "ls",
-	Short: "List recycling bin contents",
+	Short: "List trash contents",
 	Args:  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		runTrashList()
@@ -100,8 +100,8 @@ func runTrashList() {
 func runEmptyTrash() {
 	cmdutil.RequireLogin(ExitWithError)
 
-	if !GetJSONOutput() && !GetQuietOutput() {
-		if !cmdutil.ConfirmAction("Permanently delete all items in the recycling bin? This cannot be undone.", tbEmptyForce) {
+	if !GetQuietOutput() {
+		if !cmdutil.ConfirmAction("Permanently delete all items in the trash? This cannot be undone.", tbEmptyForce) {
 			output.PrintInfo("Cancelled")
 			return
 		}
@@ -116,5 +116,5 @@ func runEmptyTrash() {
 		return
 	}
 
-	fmt.Printf("Emptied recycling bin (%d items deleted)\n", payload.Count)
+	fmt.Printf("Emptied trash (%d items deleted)\n", payload.Count)
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,6 +52,8 @@ type enrolmentResult struct {
 	APIKeyID string `json:"api_key_id"`
 	Material string `json:"material"`
 	KeyEpoch int64  `json:"key_epoch"`
+	Account  string `json:"account"`
+	Username string `json:"username"`
 }
 
 var (
@@ -215,7 +218,19 @@ func (e *Enrolment) Await(timeoutSeconds int) (out string, err error) {
 	if err != nil {
 		return refuse(err.Error())
 	}
+	owner := accountOwner(material.Pub)
 	material.Zero()
+
+	confirmCtx, confirmCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer confirmCancel()
+	resp, callErr := api.NewClientWithKey(apiKey).Execute(confirmCtx, "wh", map[string]string{})
+	var who wakeBody
+	if callErr != nil || resp == nil || resp.StatusCode != 200 || json.Unmarshal(resp.Raw, &who) != nil || !who.Success || who.Username == "" {
+		return refuse("the server did not confirm which account approved this phone")
+	}
+	if owner == "" || who.AccountOwner != owner {
+		return refuse("the approved key set belongs to a different account than the server reports")
+	}
 
 	return encodeJSON(enrolmentResult{
 		OK:       true,
@@ -223,6 +238,8 @@ func (e *Enrolment) Await(timeoutSeconds int) (out string, err error) {
 		APIKeyID: claim.KeyIdentifier,
 		Material: base64.StdEncoding.EncodeToString(payload),
 		KeyEpoch: claim.KeyEpoch,
+		Account:  owner,
+		Username: who.Username,
 	})
 }
 
@@ -269,6 +286,51 @@ func (e *Enrolment) poll(ctx context.Context, deviceCode string, interval, expir
 
 func (e *Enrolment) Release(apiKey, keyIdentifier string) {
 	releaseDeviceKey(apiKey, keyIdentifier)
+}
+
+type revokeResult struct {
+	OK         bool   `json:"ok"`
+	ErrorClass string `json:"error_class,omitempty"`
+	ErrorCode  string `json:"error_code,omitempty"`
+}
+
+func RevokeDeviceKey(configJSON, apiKey, keyIdentifier string) (out string, err error) {
+	defer recovered("RevokeDeviceKey", &err)
+
+	var cfg struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if json.Unmarshal([]byte(configJSON), &cfg) != nil || !strings.HasPrefix(cfg.Endpoint, "https://") {
+		return encodeJSON(revokeResult{ErrorClass: "invalid", ErrorCode: "endpoint"})
+	}
+	if keyIdentifier == "" || !strings.HasPrefix(apiKey, keyIdentifier+".") {
+		return encodeJSON(revokeResult{ErrorClass: "invalid", ErrorCode: "identifier"})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := api.NewClientWithKeyAt(cfg.Endpoint, apiKey)
+	if client.RevokeDeviceKey(ctx, keyIdentifier) == nil {
+		return encodeJSON(revokeResult{OK: true})
+	}
+	resp, callErr := client.Execute(ctx, "wh", map[string]string{})
+	if callErr != nil || resp == nil {
+		return encodeJSON(revokeResult{ErrorClass: "unreachable"})
+	}
+	var body wakeBody
+	_ = json.Unmarshal(resp.Raw, &body)
+	switch {
+	case (resp.StatusCode == 401 || resp.StatusCode == 403) && body.ErrorCode == RevocationMarker && strings.EqualFold(body.Ident, keyIdentifier):
+		return encodeJSON(revokeResult{OK: true, ErrorCode: RevocationMarker})
+	case resp.StatusCode == 429:
+		return encodeJSON(revokeResult{ErrorClass: "rate_limited", ErrorCode: body.ErrorCode})
+	case resp.StatusCode >= 500:
+		return encodeJSON(revokeResult{ErrorClass: "server_error", ErrorCode: body.ErrorCode})
+	case resp.StatusCode == 401 || resp.StatusCode == 403:
+		return encodeJSON(revokeResult{ErrorClass: "unauthorized", ErrorCode: body.ErrorCode})
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return encodeJSON(revokeResult{ErrorClass: "still_valid", ErrorCode: body.ErrorCode})
+	}
+	return encodeJSON(revokeResult{ErrorClass: "refused", ErrorCode: body.ErrorCode})
 }
 
 func releaseDeviceKey(apiKey, keyIdentifier string) {

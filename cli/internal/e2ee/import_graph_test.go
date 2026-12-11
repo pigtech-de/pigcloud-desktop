@@ -6,15 +6,29 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+
+	"pigcloud/internal/output"
 )
+
+func TestNameUnavailableReadsAsTheTerminalPlaceholder(t *testing.T) {
+	if NameUnavailable != output.NameUnavailable {
+		t.Fatalf("e2ee.NameUnavailable %q and output.NameUnavailable %q differ; IsNameUnavailable would take the terminal's placeholder for a real name",
+			NameUnavailable, output.NameUnavailable)
+	}
+}
 
 var mobileGraph = []string{
 	"pigcloud/internal/crypto",
 	"pigcloud/internal/config",
 	"pigcloud/internal/api",
 	"pigcloud/internal/e2ee",
-	"pigcloud/internal/output",
 	"pigcloud/mobile",
+}
+
+var terminalOutput = []string{
+	"pigcloud/internal/output",
+	"github.com/fatih/color",
+	"github.com/olekukonko/tablewriter",
 }
 
 var hostOnly = []string{
@@ -83,6 +97,12 @@ func TestTheFacadeLinksNoTerminalPackage(t *testing.T) {
 				t.Fatal("go list did not return the facade itself; the assertions below would prove nothing")
 			}
 			for dep := range deps {
+				for _, banned := range terminalOutput {
+					if dep == banned || strings.HasPrefix(dep, banned+"/") {
+						t.Errorf("cli/mobile links %s on %s. Terminal output belongs to the CLI; "+
+							"send a message the binding may drop through e2ee.Warn instead", dep, goos)
+					}
+				}
 				if !strings.HasPrefix(dep, "pigcloud/") {
 					continue
 				}

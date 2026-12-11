@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pigcloud/internal/api"
@@ -34,11 +36,363 @@ const (
 	writebackParallel = 3
 )
 
-var errTeeSealStale = errors.New("upload was sealed to a retired scanner key")
-
 var errDeleteSuperseded = errors.New("local file exists again; its upload replaces the queued delete")
 
+var errNotClaimed = errors.New("writeback row was cancelled or held while claimed")
+
+var errFlushBusy = errors.New("flush timeout: a writeback batch was still in flight")
+
 var errRenameCollision = errors.New("a remote item already uses the new name")
+
+var errAuthRefused = errors.New("the server refused this device's sign-in; sign in again")
+
+const authProbeInterval = 5 * time.Minute
+
+func isAuthFailure(err error) bool {
+	return errors.Is(err, errAuthRefused) || api.IsAuthFailure(err)
+}
+
+func (w *WritebackProcessor) execute(ctx context.Context, command string, opts map[string]string) (*api.Response, error) {
+	resp, err := w.client.Execute(ctx, command, opts)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusUnauthorized {
+		return resp, errAuthRefused
+	}
+	return resp, err
+}
+
+type AuthPause struct {
+	mu    sync.Mutex
+	until time.Time
+}
+
+func (a *AuthPause) Held() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.until.IsZero()
+}
+
+func (a *AuthPause) admit(now time.Time) bool {
+	if a == nil {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.until.IsZero() {
+		return true
+	}
+	if now.Before(a.until) {
+		return false
+	}
+	a.until = now.Add(authProbeInterval)
+	return true
+}
+
+func (a *AuthPause) trip() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.until = time.Now().Add(authProbeInterval)
+	return a.until
+}
+
+func (a *AuthPause) Accepted() { a.clear() }
+
+func (a *AuthPause) clear() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.until = time.Time{}
+}
+
+const (
+	deleteQuietWindow   = 10 * time.Second
+	deleteWaitCap       = time.Minute
+	deleteRateWindow    = 24 * time.Hour
+	releasedDeletesMeta = "released_deletes"
+	sentDeletesMeta     = "sent_deletes"
+)
+
+type deleteGate struct {
+	open     bool
+	hold     bool
+	released map[int64]bool
+}
+
+func (g deleteGate) holds(entry *cache.WritebackEntry) bool {
+	return entry.Action == "delete" && !g.open && !g.released[entry.ID]
+}
+
+func isDelete(e *cache.WritebackEntry) bool { return e.Action == "delete" }
+
+func (w *WritebackProcessor) deleteGate(entries []*cache.WritebackEntry) deleteGate {
+	w.gateMu.Lock()
+	primed := w.primed
+	w.primed = true
+	w.gateMu.Unlock()
+	if primed && !slices.ContainsFunc(entries, isDelete) && !w.HoldError() {
+		return deleteGate{open: true}
+	}
+	released := releasedRows(w.cacheDB)
+	rows, err := w.cacheDB.PendingDeletes()
+	if err != nil {
+		w.setHoldErr(err)
+		return deleteGate{released: released}
+	}
+	live := map[int64]bool{}
+	var held, fresh []*cache.WritebackEntry
+	var newest int64
+	waiting := false
+	for _, row := range rows {
+		live[row.ID] = true
+		switch {
+		case row.Status == cache.StatusHeld:
+			held = append(held, row)
+		case !released[row.ID]:
+			fresh = append(fresh, row)
+			newest = max(newest, row.ID)
+			waiting = waiting || row.Attempts == 0
+		}
+	}
+	pruneReleased(w.cacheDB, live)
+	now := w.now()
+	w.gateMu.Lock()
+	if newest > w.newestDelete {
+		w.newestDelete, w.lastDeleteQueued = newest, now
+	}
+	if !waiting {
+		w.firstWaiting = time.Time{}
+	} else if w.firstWaiting.IsZero() {
+		w.firstWaiting = now
+	}
+	quiet := now.Sub(w.lastDeleteQueued) >= deleteQuietWindow || now.Sub(w.firstWaiting) >= deleteWaitCap
+	w.gateMu.Unlock()
+	if len(held) > 0 || (len(fresh) > 0 && w.root.ConfirmPassPending()) {
+		return w.holdDeletes(released, 0)
+	}
+	if len(fresh) == 0 {
+		return w.openGate(released)
+	}
+	if !quiet {
+		w.setHoldErr(nil)
+		return deleteGate{released: released}
+	}
+	files := w.deleteFiles(fresh)
+	sent := sentDeletes(w.cacheDB, now)
+	if total, err := w.cacheDB.CountLocalFiles(); err == nil && !massDeleteOf(files+sent, total+sent) {
+		return w.openGate(released)
+	}
+	return w.holdDeletes(released, files+sent)
+}
+
+func (w *WritebackProcessor) openGate(released map[int64]bool) deleteGate {
+	w.gateMu.Lock()
+	w.firstWaiting = time.Time{}
+	w.gateMu.Unlock()
+	return w.publishHeld(deleteGate{open: true, released: released})
+}
+
+func (w *WritebackProcessor) holdDeletes(released map[int64]bool, files int) deleteGate {
+	if err := w.cacheDB.HoldDeletes(slices.Collect(maps.Keys(released))); err != nil {
+		w.setHoldErr(err)
+		return deleteGate{released: released}
+	}
+	gate := w.publishHeld(deleteGate{hold: true, released: released})
+	if files > 0 {
+		mlog.Warnf("writeback: holding %d queued deletes (%d files within %s) until they are released", w.cacheDB.MassDeleteHeld(), files, deleteRateWindow)
+	}
+	return gate
+}
+
+func (w *WritebackProcessor) publishHeld(gate deleteGate) deleteGate {
+	ids, err := w.cacheDB.HeldDeleteInodes()
+	if err != nil {
+		w.setHoldErr(err)
+		return deleteGate{hold: gate.hold, released: gate.released}
+	}
+	w.cacheDB.SetMassDeleteHeld("writeback", ids)
+	w.setHoldErr(nil)
+	return gate
+}
+
+func (w *WritebackProcessor) setHoldErr(err error) {
+	w.gateMu.Lock()
+	defer w.gateMu.Unlock()
+	if err != nil && w.holdErr == nil {
+		mlog.Errorf("writeback: the delete hold could not be read or stored, deletes stay paused: %s", mlog.Cause(err))
+	}
+	w.holdErr = err
+}
+
+func (w *WritebackProcessor) HoldError() bool {
+	w.gateMu.Lock()
+	defer w.gateMu.Unlock()
+	return w.holdErr != nil
+}
+
+func (w *WritebackProcessor) FinishConfirmPass(token string) error {
+	w.batchMu.Lock()
+	defer w.batchMu.Unlock()
+	if err := w.cacheDB.HoldDeletes(slices.Collect(maps.Keys(releasedRows(w.cacheDB)))); err != nil {
+		w.setHoldErr(err)
+		return err
+	}
+	w.publishHeld(deleteGate{})
+	if w.root.Lost() != "" {
+		return errRootLost
+	}
+	return w.root.EndConfirmPass(token)
+}
+
+func (w *WritebackProcessor) deleteFiles(rows []*cache.WritebackEntry) int {
+	files := map[int64]bool{}
+	for _, row := range rows {
+		in, _ := w.cacheDB.GetInode(row.InodeID)
+		if in == nil || !in.IsDir {
+			files[row.InodeID] = true
+			continue
+		}
+		under, _ := w.cacheDB.InodesUnder(row.RemotePath)
+		for _, child := range under {
+			if !child.IsDir {
+				files[child.ID] = true
+			}
+		}
+	}
+	return len(files)
+}
+
+func (w *WritebackProcessor) primeGate() {
+	w.gateMu.Lock()
+	primed := w.primed
+	w.gateMu.Unlock()
+	if !primed {
+		w.deleteGate(nil)
+	}
+}
+
+func (w *WritebackProcessor) parkDelete(entry *cache.WritebackEntry) {
+	w.cacheDB.ParkWriteback(entry.ID, "waiting until deletes settle", time.Now().Add(deleteQuietWindow).Unix())
+}
+
+var gateMetaMu sync.Mutex
+
+func readIDs(db *cache.DB, key string) map[int64]bool {
+	var ids []int64
+	json.Unmarshal([]byte(db.GetMeta(key)), &ids)
+	set := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set
+}
+
+func storeIDs(db *cache.DB, key string, set map[int64]bool) {
+	ids := slices.Sorted(maps.Keys(set))
+	data, _ := json.Marshal(ids)
+	db.SetMeta(key, string(data))
+}
+
+func releasedRows(db *cache.DB) map[int64]bool {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	return readIDs(db, releasedDeletesMeta)
+}
+
+func pruneReleased(db *cache.DB, live map[int64]bool) {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	released := readIDs(db, releasedDeletesMeta)
+	n := len(released)
+	maps.DeleteFunc(released, func(id int64, _ bool) bool { return !live[id] })
+	if len(released) != n {
+		storeIDs(db, releasedDeletesMeta, released)
+	}
+}
+
+func markRowsReleased(db *cache.DB, rowIDs []int64) {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	released := readIDs(db, releasedDeletesMeta)
+	for _, id := range rowIDs {
+		released[id] = true
+	}
+	storeIDs(db, releasedDeletesMeta, released)
+}
+
+func forgetReleased(db *cache.DB, rowID int64) bool {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	released := readIDs(db, releasedDeletesMeta)
+	if !released[rowID] {
+		return false
+	}
+	delete(released, rowID)
+	storeIDs(db, releasedDeletesMeta, released)
+	return true
+}
+
+type sentDelete struct {
+	At    int64 `json:"t"`
+	Files int   `json:"n"`
+}
+
+func sentWithin(db *cache.DB, now time.Time) []sentDelete {
+	var sent []sentDelete
+	json.Unmarshal([]byte(db.GetMeta(sentDeletesMeta)), &sent)
+	cutoff := now.Add(-deleteRateWindow).Unix()
+	return slices.DeleteFunc(sent, func(s sentDelete) bool { return s.At <= cutoff })
+}
+
+func sentDeletes(db *cache.DB, now time.Time) int {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	total := 0
+	for _, s := range sentWithin(db, now) {
+		total += s.Files
+	}
+	return total
+}
+
+func recordSentDeletes(db *cache.DB, now time.Time, files int) {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	data, _ := json.Marshal(append(sentWithin(db, now), sentDelete{At: now.Unix(), Files: files}))
+	db.SetMeta(sentDeletesMeta, string(data))
+}
+
+func resetSentDeletes(db *cache.DB) {
+	gateMetaMu.Lock()
+	defer gateMetaMu.Unlock()
+	db.SetMeta(sentDeletesMeta, "[]")
+}
+
+type authBatch struct {
+	pause   *AuthPause
+	probing bool
+	mu      sync.Mutex
+	spent   bool
+}
+
+func newAuthBatch(pause *AuthPause) *authBatch {
+	return &authBatch{pause: pause, probing: pause.Held()}
+}
+
+func (b *authBatch) skip() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.pause.Held() || (b.probing && !b.spent) {
+		b.spent = true
+		return false
+	}
+	return true
+}
 
 type WritebackProcessor struct {
 	vfs      *vfs.VFS
@@ -48,6 +402,21 @@ type WritebackProcessor struct {
 	syncDir  string
 	activity ActivityFunc
 	upload   func(context.Context, *cache.WritebackEntry) (uploadedContent, error)
+	remove   func(context.Context, *cache.WritebackEntry) error
+	now      func() time.Time
+	auth     AuthPause
+	root     *SyncRoot
+
+	gateMu           sync.Mutex
+	newestDelete     int64
+	lastDeleteQueued time.Time
+	firstWaiting     time.Time
+	primed           bool
+	holdErr          error
+	batchMu          sync.Mutex
+
+	inFlight  atomic.Int64
+	uploading atomic.Int64
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -57,6 +426,8 @@ func (w *WritebackProcessor) SetActivityCallback(fn ActivityFunc) {
 	w.activity = fn
 }
 
+func (w *WritebackProcessor) AuthPause() *AuthPause { return &w.auth }
+
 func NewWritebackProcessor(v *vfs.VFS, client *api.Client, cacheDB *cache.DB, store *cache.Store, syncDir string) *WritebackProcessor {
 	return &WritebackProcessor{
 		vfs:     v,
@@ -64,8 +435,12 @@ func NewWritebackProcessor(v *vfs.VFS, client *api.Client, cacheDB *cache.DB, st
 		cacheDB: cacheDB,
 		store:   store,
 		syncDir: syncDir,
+		now:     time.Now,
+		root:    newSyncRoot(syncDir),
 	}
 }
+
+func (w *WritebackProcessor) SetSyncRoot(r *SyncRoot) { w.root = r }
 
 func (w *WritebackProcessor) localPath(remotePath string) (string, bool) {
 	if w.syncDir == "" || remotePath == "" {
@@ -119,9 +494,21 @@ func (w *WritebackProcessor) FlushAll(timeout time.Duration) (FlushResult, error
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	for !w.batchMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return w.withDeferred(FlushResult{}), errFlushBusy
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer w.batchMu.Unlock()
 
 	var res FlushResult
 	for {
+		if !w.auth.admit(time.Now()) {
+			break
+		}
+		w.primeGate()
 		entries, err := w.cacheDB.DequeueWriteback(processBatchSize, 0)
 		if err != nil {
 			return w.withDeferred(res), err
@@ -131,17 +518,25 @@ func (w *WritebackProcessor) FlushAll(timeout time.Duration) (FlushResult, error
 		}
 
 		var held []*cache.WritebackEntry
+		gate := w.deleteGate(entries)
+		batch := newAuthBatch(&w.auth)
 		for i, entry := range entries {
 			if ctx.Err() != nil {
 				w.requeue(entries[i:])
 				w.requeue(held)
 				return w.withDeferred(res), fmt.Errorf("flush timeout with entries remaining")
 			}
-			if w.heldByConflict(entry) {
+			if gate.holds(entry) {
+				if !gate.hold {
+					w.parkDelete(entry)
+				}
+				continue
+			}
+			if w.heldByConflict(entry) || batch.skip() {
 				held = append(held, entry)
 				continue
 			}
-			if w.processEntry(ctx, entry) {
+			if w.runEntry(ctx, entry) {
 				res.Flushed++
 			}
 		}
@@ -183,7 +578,7 @@ func (w *WritebackProcessor) heldByConflict(entry *cache.WritebackEntry) bool {
 
 func (w *WritebackProcessor) requeue(entries []*cache.WritebackEntry) {
 	for _, e := range entries {
-		w.cacheDB.UpdateWriteback(e.ID, "pending", e.LastError, e.Attempts)
+		w.cacheDB.ReleaseClaim(e.ID)
 	}
 }
 
@@ -204,6 +599,14 @@ func (w *WritebackProcessor) loop(ctx context.Context) {
 }
 
 func (w *WritebackProcessor) processBatch(ctx context.Context) {
+	if !w.auth.admit(time.Now()) {
+		return
+	}
+	if !w.batchMu.TryLock() {
+		return
+	}
+	defer w.batchMu.Unlock()
+	w.primeGate()
 	claimBefore := time.Now().Add(-debounceDelay).Unix()
 	entries, err := w.cacheDB.DequeueWriteback(processBatchSize, claimBefore)
 	if err != nil || len(entries) == 0 {
@@ -213,6 +616,8 @@ func (w *WritebackProcessor) processBatch(ctx context.Context) {
 	var mu sync.Mutex
 	var held []*cache.WritebackEntry
 	var wg sync.WaitGroup
+	gate := w.deleteGate(entries)
+	batch := newAuthBatch(&w.auth)
 	sem := make(chan struct{}, writebackParallel)
 	for _, group := range groupWriteback(entries) {
 		select {
@@ -228,18 +633,38 @@ func (w *WritebackProcessor) processBatch(ctx context.Context) {
 					w.requeue(group[i:])
 					return
 				}
-				if w.heldByConflict(entry) {
+				if gate.holds(entry) {
+					if !gate.hold {
+						w.parkDelete(entry)
+					}
+					continue
+				}
+				if w.heldByConflict(entry) || batch.skip() {
 					mu.Lock()
 					held = append(held, entry)
 					mu.Unlock()
 					continue
 				}
-				w.processEntry(ctx, entry)
+				w.runEntry(ctx, entry)
 			}
 		})
 	}
 	wg.Wait()
 	w.requeue(held)
+}
+
+func (w *WritebackProcessor) runEntry(ctx context.Context, entry *cache.WritebackEntry) bool {
+	w.inFlight.Add(1)
+	defer w.inFlight.Add(-1)
+	if entry.Action == "upload" {
+		w.uploading.Add(1)
+		defer w.uploading.Add(-1)
+	}
+	return w.processEntry(ctx, entry)
+}
+
+func (w *WritebackProcessor) InFlight() (entries, uploads int) {
+	return int(w.inFlight.Load()), int(w.uploading.Load())
 }
 
 func (w *WritebackProcessor) processEntry(ctx context.Context, entry *cache.WritebackEntry) bool {
@@ -261,6 +686,11 @@ func (w *WritebackProcessor) processEntry(ctx context.Context, entry *cache.Writ
 		}
 	}
 
+	if reason := w.root.Lost(); reason != "" {
+		w.cacheDB.ParkWriteback(entry.ID, reason, time.Now().Add(parentWaitDelay).Unix())
+		return false
+	}
+
 	var err error
 	var uploaded uploadedContent
 	switch entry.Action {
@@ -270,14 +700,31 @@ func (w *WritebackProcessor) processEntry(ctx context.Context, entry *cache.Writ
 			upload = w.processUpload
 		}
 		uploaded, err = upload(ctx, entry)
-		if errors.Is(err, errTeeSealStale) {
-			mlog.Warnf("writeback: the scanner's sealing key changed, sealing inode %d again", entry.InodeID)
-			uploaded, err = upload(ctx, entry)
-		}
 	case "mkdir":
 		err = w.processMkdir(ctx, entry)
 	case "delete":
-		err = w.processDelete(ctx, entry)
+		if released := releasedRows(w.cacheDB); !released[entry.ID] && w.root.ConfirmPassPending() {
+			if !w.holdDeletes(released, 0).hold {
+				w.parkDelete(entry)
+			}
+			return false
+		}
+		files := w.deleteFiles([]*cache.WritebackEntry{entry})
+		if err = w.deleteSuperseded(entry); err == nil {
+			remove := w.remove
+			if remove == nil {
+				remove = w.processDelete
+			}
+			err = remove(ctx, entry)
+		}
+		if errors.Is(err, errNotClaimed) {
+			return false
+		}
+		if err == nil || errors.Is(err, errDeleteSuperseded) {
+			if !forgetReleased(w.cacheDB, entry.ID) && err == nil {
+				recordSentDeletes(w.cacheDB, w.now(), files)
+			}
+		}
 	case "rename":
 		err = w.processRename(ctx, entry)
 	default:
@@ -288,9 +735,23 @@ func (w *WritebackProcessor) processEntry(ctx context.Context, entry *cache.Writ
 		w.cacheDB.DeleteWriteback(entry.ID)
 		return true
 	}
+	if err != nil && ctx.Err() != nil {
+		w.cacheDB.ReleaseClaim(entry.ID)
+		return false
+	}
 	if errors.Is(err, vfs.ErrParentPending) {
 		w.cacheDB.DeferWriteback(entry.ID, err.Error(), entry.Attempts, time.Now().Add(parentWaitDelay).Unix())
 		return false
+	}
+	if isAuthFailure(err) {
+		w.auth.trip()
+		mlog.Errorf("writeback: %v; transfers paused, %s stays queued", errAuthRefused, entry.RemotePath)
+		w.cacheDB.SetSyncStatus(entry.InodeID, cache.StatusPending, errAuthRefused.Error())
+		w.cacheDB.DeferWriteback(entry.ID, errAuthRefused.Error(), entry.Attempts, time.Now().Unix())
+		return false
+	}
+	if err == nil {
+		w.auth.clear()
 	}
 	if err != nil {
 		attempts := entry.Attempts + 1
@@ -626,20 +1087,6 @@ func (w *WritebackProcessor) processUpload(ctx context.Context, entry *cache.Wri
 		"signing_pk_mldsa":   base64.StdEncoding.EncodeToString(signPub.Mldsa),
 	}
 
-	teeKeys := e2ee.FetchTeeEnclaveKeySet(ctx)
-	if teeKeys == nil && !e2ee.TeeScannerDisabledByServer() {
-		if refusal := e2ee.TeeEnclaveKeyRefusal(); refusal != nil {
-			return uploadedContent{}, fmt.Errorf("scanner key refused: %w", refusal)
-		}
-		return uploadedContent{}, fmt.Errorf("scanner key unavailable; scanner cannot decrypt the upload")
-	}
-	if teeKeys != nil {
-		teeSealed, err := crypto.SealDataKey(dataKey, teeKeys)
-		if err != nil {
-			return uploadedContent{}, fmt.Errorf("seal data key to the scanner: %w", err)
-		}
-		e2eeOpts["tee_sealed_key"] = base64.StdEncoding.EncodeToString(teeSealed)
-	}
 	if w.vfs.NameKey != nil {
 		if h, err := crypto.ComputePlaintextHmac(encMeta.PlaintextSHA256, w.vfs.NameKey); err == nil {
 			e2eeOpts["plaintext_hmac"] = h
@@ -675,15 +1122,6 @@ func (w *WritebackProcessor) processUpload(ctx context.Context, entry *cache.Wri
 	if err != nil {
 		if isPermanent(err) {
 			return uploadedContent{}, err
-		}
-		if teeKeys != nil {
-			stale, refusal := e2ee.TeeSealWentStale(ctx, err, teeKeys)
-			if refusal != nil {
-				return uploadedContent{}, fmt.Errorf("scanner key refused: %w", refusal)
-			}
-			if stale {
-				return uploadedContent{}, fmt.Errorf("%w: %w", errTeeSealStale, classifyUploadError(err))
-			}
 		}
 		return uploadedContent{}, classifyUploadError(err)
 	}
@@ -732,7 +1170,7 @@ func (w *WritebackProcessor) processMkdir(ctx context.Context, entry *cache.Writ
 	options["e2ee_sealed_parent"] = ident.sealed
 
 	resp, err := w.sendCreate(ctx, entry, entry.RemotePath, options, func(opts map[string]string) (*api.Response, error) {
-		return w.client.Execute(ctx, "mk", opts)
+		return w.execute(ctx, "mk", opts)
 	})
 	if err != nil {
 		return fmt.Errorf("mkdir: %w", err)
@@ -832,7 +1270,10 @@ func (w *WritebackProcessor) sendCreate(ctx context.Context, entry *cache.Writeb
 	return resp, err
 }
 
-func (w *WritebackProcessor) processDelete(ctx context.Context, entry *cache.WritebackEntry) error {
+func (w *WritebackProcessor) deleteSuperseded(entry *cache.WritebackEntry) error {
+	if !w.cacheDB.WritebackClaimed(entry.ID) {
+		return errNotClaimed
+	}
 	if inode, changed := w.localFileBack(entry); inode != nil {
 		if !changed {
 			return errDeleteSuperseded
@@ -845,12 +1286,65 @@ func (w *WritebackProcessor) processDelete(ctx context.Context, entry *cache.Wri
 		}
 		return errDeleteSuperseded
 	}
+	if lp, ok := w.localPath(entry.RemotePath); ok && presentExactly(lp) {
+		return errDeleteSuperseded
+	}
+	return nil
+}
+
+func presentExactly(lp string) bool {
+	if _, err := os.Lstat(lp); err != nil {
+		return false
+	}
+	names, err := os.ReadDir(filepath.Dir(lp))
+	return err == nil && slices.ContainsFunc(names, func(e os.DirEntry) bool { return e.Name() == filepath.Base(lp) })
+}
+
+func (w *WritebackProcessor) remoteReplaced(ctx context.Context, entry *cache.WritebackEntry, options map[string]string) (bool, error) {
+	inode, _ := w.cacheDB.GetInode(entry.InodeID)
+	if inode == nil || inode.NodeID == "" {
+		return false, nil
+	}
+	resp, err := w.execute(ctx, "in", options)
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	if !resp.Success {
+		return false, errors.New(resp.Message)
+	}
+	var info api.InfoPayload
+	if err := json.Unmarshal(resp.Raw, &info); err != nil {
+		return false, err
+	}
+	return info.Details.NodeID != "" && !strings.EqualFold(info.Details.NodeID, inode.NodeID), nil
+}
+
+func (w *WritebackProcessor) processDelete(ctx context.Context, entry *cache.WritebackEntry) error {
 	options := map[string]string{
 		"source": "/" + entry.RemotePath,
 	}
 	addPathTokens(options, entry.RemotePath, w.vfs.NameKey)
 
-	resp, err := w.client.Execute(ctx, "rm", options)
+	replaced, err := w.remoteReplaced(ctx, entry, options)
+	if err != nil {
+		return fmt.Errorf("delete: check remote: %w", err)
+	}
+	if replaced {
+		if err := w.deleteSuperseded(entry); err != nil {
+			return err
+		}
+		mlog.Warnf("writeback: inode %d was replaced remotely since its delete was queued; keeping the newer file", entry.InodeID)
+		forgetLocalCopy(w.cacheDB, w.vfs, entry.InodeID)
+		return errDeleteSuperseded
+	}
+	if err := w.deleteSuperseded(entry); err != nil {
+		return err
+	}
+
+	resp, err := w.execute(ctx, "rm", options)
 	if err != nil {
 		return fmt.Errorf("delete: %w", err)
 	}
@@ -959,7 +1453,7 @@ func (w *WritebackProcessor) processRename(ctx context.Context, entry *cache.Wri
 	}
 	options["e2ee_sealed_parent"] = sealed
 
-	resp, err := w.client.Execute(ctx, "mv", options)
+	resp, err := w.execute(ctx, "mv", options)
 	if api.HasErrorCode(resp, err, "path_exists") {
 		return permanent(errRenameCollision)
 	}

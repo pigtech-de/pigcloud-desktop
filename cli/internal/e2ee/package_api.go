@@ -39,18 +39,6 @@ func DecryptE2EEName(e2eeDisplayNameB64 string) string {
 	return defaultSession.DecryptE2EEName(e2eeDisplayNameB64)
 }
 
-func TeeScannerDisabledByServer() bool { return defaultSession.TeeScannerDisabledByServer() }
-
-func TeeEnclaveKeyRefusal() error { return defaultSession.TeeEnclaveKeyRefusal() }
-
-func FetchTeeEnclaveKeySet(ctx context.Context) *crypto.PublicKeySet {
-	return defaultSession.FetchTeeEnclaveKeySet(ctx)
-}
-
-func TeeSealWentStale(ctx context.Context, err error, sealedTo *crypto.PublicKeySet) (bool, error) {
-	return defaultSession.TeeSealWentStale(ctx, err, sealedTo)
-}
-
 func AddE2eeNameFields(options map[string]string, fileName, fullPath string) error {
 	return defaultSession.AddE2eeNameFields(options, fileName, fullPath)
 }

@@ -28,6 +28,7 @@ if (process.isMainFrame && trusted) {
         retry: value => invoke('retry', value),
         flush: value => invoke('flush', value),
         release: value => invoke('release', value),
+        confirm: value => invoke('confirm', value),
         pickFolder: () => invoke('pickFolder'),
         pickCli: () => invoke('pickCli'),
         resetCli: () => invoke('resetCli'),

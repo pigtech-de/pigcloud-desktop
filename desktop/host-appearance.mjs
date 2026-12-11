@@ -77,11 +77,12 @@ export function jumpAction(argv) {
 }
 
 function entries(snapshot, t) {
-    return [
+    const shown = [
         {action: 'cloud', label: t('desktopNativeOpen')},
         {action: 'sync', label: t('desktopNativeSettings')},
-        {action: 'toggle', label: t(anyRunning(snapshot) ? 'desktopNativePause' : 'desktopNativeResume')},
     ];
+    if (snapshot?.state === 'unavailable') return shown;
+    return [...shown, {action: 'toggle', label: t(anyRunning(snapshot) ? 'desktopNativeStopAll' : 'desktopNativeStartAll')}];
 }
 
 export function shellMenuKey(snapshot, t) {

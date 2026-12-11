@@ -98,9 +98,37 @@ func PrintSuccess(message string) {
 	fmt.Fprintln(os.Stderr, color.GreenString("✓")+" "+message)
 }
 
+type ErrorDetail struct {
+	Code       string
+	Class      string
+	Status     int
+	MessageKey string
+}
+
 func PrintError(message string) {
+	printError(message, ErrorDetail{})
+}
+
+func PrintErrorDetail(message string, detail ErrorDetail) {
+	printError(message, detail)
+}
+
+func printError(message string, detail ErrorDetail) {
 	if jsonErrors {
-		line, err := json.Marshal(map[string]any{"success": false, "message": message})
+		payload := map[string]any{"success": false, "message": message}
+		if detail.Code != "" {
+			payload["code"] = detail.Code
+		}
+		if detail.Class != "" {
+			payload["errorClass"] = detail.Class
+		}
+		if detail.Status != 0 {
+			payload["status"] = detail.Status
+		}
+		if detail.MessageKey != "" {
+			payload["messageKey"] = detail.MessageKey
+		}
+		line, err := json.Marshal(payload)
 		if err == nil {
 			fmt.Println(string(line))
 			return

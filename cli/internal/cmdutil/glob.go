@@ -58,7 +58,7 @@ func ExpandRemoteGlob(ctx context.Context, pattern string, exitFn func()) []Glob
 func ExpandPathArgs(ctx context.Context, args []string, exitFn func()) []string {
 	var out []string
 	for _, arg := range args {
-		if !IsGlobArg(arg) {
+		if !IsGlobArg(arg) || existsLiterally(ctx, arg) {
 			out = append(out, arg)
 			continue
 		}
@@ -72,6 +72,11 @@ func ExpandPathArgs(ctx context.Context, args []string, exitFn func()) []string 
 		}
 	}
 	return out
+}
+
+func existsLiterally(ctx context.Context, arg string) bool {
+	_, err := StatRemote(ctx, ResolvePath(arg))
+	return err == nil
 }
 
 func ForEachExpandedPath(args []string, fn func(string), exitFn func()) {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"pigcloud/internal/api"
 	"pigcloud/internal/mount/cache"
 	"pigcloud/internal/mount/vfs"
 )
@@ -90,6 +91,38 @@ func TestWalkAndSyncAcceptsUnchangedLocalCopy(t *testing.T) {
 	}
 	if !node.Cached {
 		t.Error("unchanged copy not marked cached")
+	}
+}
+
+func TestFirstSetupSettlesIdenticalSameNamedFiles(t *testing.T) {
+	for _, remote := range []string{"identical on both sides", "different on the server"} {
+		d, db, syncDir := newDownloader(t, "")
+		local := "identical on both sides"
+		writeFile(t, filepath.Join(syncDir, "same.txt"), local)
+		id, _ := db.UpsertInode(&cache.Inode{RemotePath: "same.txt", DisplayName: "same.txt", Size: int64(len(remote)), Etag: "version-a"})
+		node := vfs.NewFileNode("same.txt", "same.txt", int64(len(remote)), time.Now().Add(-time.Hour), nil)
+		node.ID = id
+		node.Etag = "version-a"
+		d.fetchFile = func(context.Context, string) ([]byte, *api.DownloadResult, error) {
+			return []byte(remote), &api.DownloadResult{}, nil
+		}
+		var downloaded, skipped int64
+		var wg sync.WaitGroup
+		if err := d.walkAndSync(context.Background(), node, &downloaded, &skipped, &wg); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		inode, _ := db.GetInode(id)
+		_, baseline, version, _ := db.LocalContentState(id)
+		if remote == local && (inode.SyncStatus != cache.StatusSynced || baseline != digestOf(local) || version != "version-a" || !node.Cached) {
+			t.Fatalf("identical same-named files did not settle as synced: %+v baseline=%q version=%q", inode, baseline, version)
+		}
+		if remote != local && inode.SyncStatus != cache.StatusConflict {
+			t.Fatalf("different same-named files settled without a conflict: %+v", inode)
+		}
+		if got, _ := os.ReadFile(filepath.Join(syncDir, "same.txt")); string(got) != local {
+			t.Fatalf("the local copy was overwritten: %q", got)
+		}
 	}
 }
 

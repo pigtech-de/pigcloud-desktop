@@ -14,9 +14,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const (
+	findMaxLimit  = 1000
+	findMaxWindow = 10000
+)
+
 var (
 	findType       string
 	findLimit      int
+	findOffset     int
 	findAll        bool
 	findRegex      bool
 	findFixed      bool
@@ -62,6 +68,7 @@ func init() {
 		return []string{"f\tFiles only", "d\tDirectories only"}, cobra.ShellCompDirectiveNoFileComp
 	})
 	findCmd.Flags().IntVarP(&findLimit, "limit", "n", 100, "maximum number of results")
+	findCmd.Flags().IntVarP(&findOffset, "offset", "o", 0, "skip this many matches (for paging past --limit; --limit plus --offset max 10000)")
 	findCmd.Flags().BoolVarP(&findAll, "all", "a", false, "include hidden files in results")
 	findCmd.Flags().BoolVarP(&findRegex, "regex", "E", false, "treat pattern as regular expression")
 	findCmd.Flags().BoolVarP(&findFixed, "fixed", "F", false, "treat pattern as literal substring")
@@ -74,11 +81,19 @@ func runFind(pattern, searchPath string) {
 	ctx, cancel := cmdutil.StartAuthed(ExitWithError)
 	defer cancel()
 
+	if findOffset < 0 || min(findLimit, findMaxLimit)+findOffset > findMaxWindow {
+		output.PrintError(fmt.Sprintf("--offset must be between 0 and %d minus --limit (--limit is capped at %d)", findMaxWindow, findMaxLimit))
+		ExitWithError()
+	}
+
 	resolvedPath := cmdutil.ResolvePath(searchPath)
 	options := map[string]string{
 		"pattern": pattern,
 		"source":  resolvedPath,
 		"limit":   fmt.Sprintf("%d", findLimit),
+	}
+	if findOffset > 0 {
+		options["offset"] = fmt.Sprintf("%d", findOffset)
 	}
 	if findType != "" {
 		options["type"] = findType
@@ -209,6 +224,6 @@ func runFind(pattern, searchPath string) {
 
 func printFindLimited(limited bool) {
 	if limited {
-		output.PrintWarning(fmt.Sprintf("Results may be incomplete: the search stopped at %d items. Narrow the pattern or path, or raise --limit.", findLimit))
+		output.PrintWarning(fmt.Sprintf("Results may be incomplete: the search stopped at %d items. Narrow the pattern or path, raise --limit (max %d), or page on with --offset %d (--limit plus --offset max %d).", min(findLimit, findMaxLimit), findMaxLimit, findOffset+min(findLimit, findMaxLimit), findMaxWindow))
 	}
 }

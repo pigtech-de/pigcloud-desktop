@@ -19,20 +19,59 @@ import (
 var cpDry bool
 
 var cpCmd = &cobra.Command{
-	Use:               "cp <source> <target>",
-	GroupID:           GroupFiles,
-	Aliases:           []string{"copy"},
-	Short:             "Copy a file or directory",
-	Args:              cobra.ExactArgs(2),
+	Use:     "cp <source>... <target>",
+	GroupID: GroupFiles,
+	Aliases: []string{"copy"},
+	Short:   "Copy files or directories",
+	Long: `Copy files or directories to a new location.
+
+If target is a directory, sources are copied into it.
+If target doesn't exist, a single source is copied to target.
+
+Accepts multiple sources and glob patterns; the last argument is the target,
+which must be an existing directory when copying more than one source.
+
+Flags:
+  -d, --dry-run   Show what would be copied without actually copying`,
+	Example: `pc cp /draft.txt /final.txt        # Copy to a new name
+pc cp a.txt b.txt /Archive/         # Copy several into a directory
+pc cp "*.log" /logs/                # Copy by glob`,
+	Args:              cobra.MinimumNArgs(2),
 	ValidArgsFunction: completion.RemotePathCompletion,
 	Run: func(cmd *cobra.Command, args []string) {
-		runCopy(args[0], args[1])
+		runCopyMulti(args)
 	},
 }
 
 func init() {
 	cpCmd.Flags().BoolVarP(&cpDry, "dry-run", "d", false, "Preview what would be copied without making changes")
 	rootCmd.AddCommand(cpCmd)
+}
+
+func runCopyMulti(args []string) {
+	ctx, cancel := cmdutil.StartAuthed(ExitWithError)
+	defer cancel()
+
+	target := args[len(args)-1]
+	sources := cmdutil.ExpandPathArgs(ctx, args[:len(args)-1], ExitWithError)
+	if len(sources) == 0 {
+		output.PrintError("Nothing to copy")
+		ExitWithError()
+	}
+	if len(sources) > 1 {
+		isDir, err := cmdutil.IsExistingDirectory(ctx, cmdutil.ResolvePath(target))
+		if err != nil {
+			output.PrintError("Could not check " + target + ": " + err.Error())
+			ExitWithError()
+		}
+		if !isDir {
+			output.PrintError("Target must be an existing directory when copying multiple sources: " + target)
+			ExitWithError()
+		}
+	}
+	for _, source := range sources {
+		runCopy(source, target)
+	}
 }
 
 func runCopy(source, target string) {
@@ -61,20 +100,8 @@ type subtreeNameEntry struct {
 }
 
 func addCopyMap(ctx context.Context, options map[string]string, resolvedSource, destDir, landed string, parentKey []byte) func(map[string]string) error {
-	if parentKey == nil {
-		return nil
-	}
-	source, err := cmdutil.StatRemote(ctx, resolvedSource)
-	if errors.Is(err, cmdutil.ErrRemoteMissing) {
-		err = fmt.Errorf("not found: %s", resolvedSource)
-	}
-	if err != nil {
-		refuseWrite(err)
-		return nil
-	}
-	destID, err := cmdutil.ResolveDirID(ctx, destDir)
-	if err != nil {
-		refuseWrite(err)
+	source, destID, ok := resolveWriteEnds(ctx, resolvedSource, destDir, parentKey)
+	if !ok {
 		return nil
 	}
 	var built *tree.Tree

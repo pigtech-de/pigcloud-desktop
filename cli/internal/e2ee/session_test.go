@@ -94,7 +94,7 @@ func TestTwoSessionsShareNoKeyMaterial(t *testing.T) {
 	}
 }
 
-func TestASecondSessionSeesNeitherTheSigningPinNorTheTeeMemos(t *testing.T) {
+func TestASecondSessionDoesNotSeeTheSigningPubs(t *testing.T) {
 	isolateKeyEnv(t)
 	f := newKeyFixture(t)
 	f.install(t)
@@ -108,35 +108,6 @@ func TestASecondSessionSeesNeitherTheSigningPinNorTheTeeMemos(t *testing.T) {
 	}
 	if otherEd, otherMl := second.resolveOwnSigningPubs(); len(otherEd) != 0 || len(otherMl) != 0 {
 		t.Error("a locked session resolved signing pubs off the first session's cache")
-	}
-
-	memo := &crypto.PublicKeySet{X25519: f.pub.X25519, Kyber: f.pub.Kyber}
-	first.mu.Lock()
-	first.teeEnclaveKeySet = memo
-	first.teeEnclaveKeyRefusal = errors.New("refused earlier")
-	first.mu.Unlock()
-
-	if second.teeEnclaveKeySet != nil || second.TeeEnclaveKeyRefusal() != nil {
-		t.Error("the second session already holds the first's TEE memos")
-	}
-
-	second.forgetTeeAttestationMemos()
-	first.mu.Lock()
-	survived := first.teeEnclaveKeySet
-	refusal := first.teeEnclaveKeyRefusal
-	first.mu.Unlock()
-	if survived != memo {
-		t.Error("forgetting one session's TEE memo cleared another session's")
-	}
-	if refusal == nil {
-		t.Error("forgetting one session's refusal cleared another session's")
-	}
-
-	first.forgetTeeAttestationMemos()
-	first.mu.Lock()
-	defer first.mu.Unlock()
-	if first.teeEnclaveKeySet != nil || first.teeEnclaveKeyRefusal != nil {
-		t.Error("a session's own forget left its memos behind")
 	}
 }
 
@@ -309,15 +280,13 @@ func TestRefusalsComeBackAsErrorsCarryingTheTerminalMessage(t *testing.T) {
 }
 
 var pinnedRefusalMessages = map[string]string{
-	"ErrNoEncryptionKeys":     "No encryption keys configured. Run 'pc li' to set up encryption.",
-	"ErrDeviceKeysLost":       "Encryption keys unavailable (device keychain locked or reset). Run 'pc login' again.",
-	"ErrKeysLocked":           "Keys are locked. Run 'pc uk' to unlock.",
-	"ErrWrongPassword":        "Wrong password",
-	"ErrNoSigningKeys":        "Signing keys not configured for this account. Open the web app to complete E2EE setup.",
-	"ErrSigningUnlockFailed":  "Failed to unlock signing keys. Re-run 'pc uk' to refresh, then retry.",
-	"ErrScannerUnreachable":   "Security scanner is not reachable. Please try again shortly.",
-	"ErrNoKeychainForDevice":  "no OS keychain available to hold the device key",
-	"ErrScannerRefusedUpload": "Security scanner refused",
+	"ErrNoEncryptionKeys":    "No encryption keys configured. Run 'pc li' to set up encryption.",
+	"ErrDeviceKeysLost":      "Encryption keys unavailable (device keychain locked or reset). Run 'pc login' again.",
+	"ErrKeysLocked":          "Keys are locked. Run 'pc uk' to unlock.",
+	"ErrWrongPassword":       "Wrong password",
+	"ErrNoSigningKeys":       "Signing keys not configured for this account. Open the web app to complete E2EE setup.",
+	"ErrSigningUnlockFailed": "Failed to unlock signing keys. Re-run 'pc uk' to refresh, then retry.",
+	"ErrNoKeychainForDevice": "no OS keychain available to hold the device key",
 }
 
 var pinnedFaultPrefixes = []string{
@@ -332,7 +301,6 @@ var pinnedFaultPrefixes = []string{
 	"Failed to open encrypted file for signing",
 	"Failed to read password",
 	"Failed to seal data key",
-	"Failed to seal data key to the scanner",
 	"Failed to seal display name",
 	"Failed to seal parent ref",
 	"Failed to seal path segment",
@@ -344,15 +312,13 @@ var pinnedFaultPrefixes = []string{
 
 func TestEverySentinelKeepsItsWording(t *testing.T) {
 	live := map[string]*Fault{
-		"ErrNoEncryptionKeys":     ErrNoEncryptionKeys,
-		"ErrDeviceKeysLost":       ErrDeviceKeysLost,
-		"ErrKeysLocked":           ErrKeysLocked,
-		"ErrWrongPassword":        ErrWrongPassword,
-		"ErrNoSigningKeys":        ErrNoSigningKeys,
-		"ErrSigningUnlockFailed":  ErrSigningUnlockFailed,
-		"ErrScannerUnreachable":   ErrScannerUnreachable,
-		"ErrNoKeychainForDevice":  ErrNoKeychainForDevice,
-		"ErrScannerRefusedUpload": ErrScannerRefusedUpload,
+		"ErrNoEncryptionKeys":    ErrNoEncryptionKeys,
+		"ErrDeviceKeysLost":      ErrDeviceKeysLost,
+		"ErrKeysLocked":          ErrKeysLocked,
+		"ErrWrongPassword":       ErrWrongPassword,
+		"ErrNoSigningKeys":       ErrNoSigningKeys,
+		"ErrSigningUnlockFailed": ErrSigningUnlockFailed,
+		"ErrNoKeychainForDevice": ErrNoKeychainForDevice,
 	}
 	if len(live) != len(pinnedRefusalMessages) {
 		t.Fatalf("the table covers %d sentinels and the package exports %d", len(pinnedRefusalMessages), len(live))

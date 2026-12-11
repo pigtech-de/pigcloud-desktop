@@ -144,7 +144,7 @@ func TestStagingLandsUnderTheCacheDir(t *testing.T) {
 	if err := s.Unlock(newKeyBlob(t, "correct horse battery staple")); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	scannerOffServer(t)
+	refusingServer(t)
 
 	local := filepath.Join(dir, "capture.bin")
 	if err := os.WriteFile(local, []byte("bytes"), 0o600); err != nil {
@@ -279,11 +279,6 @@ func TestCancelStopsAnUploadInFlight(t *testing.T) {
 		if answersIn(w, r) {
 			return
 		}
-		if r.URL.Query().Get("action") == "tee-attestation" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"success":true,"enabled":false,"available":false}`))
-			return
-		}
 		<-release
 		w.WriteHeader(http.StatusBadGateway)
 	}))
@@ -352,7 +347,7 @@ func TestAProgressCallbackMayTouchTheSession(t *testing.T) {
 	if err := s.Unlock(newKeyBlob(t, "correct horse battery staple")); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	scannerOffServer(t)
+	refusingServer(t)
 
 	local := filepath.Join(dir, "capture.bin")
 	if err := os.WriteFile(local, []byte("bytes for the wire"), 0o600); err != nil {
@@ -392,7 +387,7 @@ func TestAPanickingProgressCallbackStillYieldsACursor(t *testing.T) {
 	if err := s.Unlock(newKeyBlob(t, "correct horse battery staple")); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	scannerOffServer(t)
+	refusingServer(t)
 
 	local := filepath.Join(dir, "capture.bin")
 	if err := os.WriteFile(local, []byte("bytes for the wire"), 0o600); err != nil {
@@ -447,11 +442,6 @@ func TestASecondConcurrentUploadIsRefused(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if answersIn(w, r) {
-			return
-		}
-		if r.URL.Query().Get("action") == "tee-attestation" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"success":true,"enabled":false,"available":false}`))
 			return
 		}
 		<-release
@@ -524,11 +514,6 @@ func TestCancelDoesNotBlockBehindTheEncryptPass(t *testing.T) {
 	var once sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if answersIn(w, r) {
-			return
-		}
-		if r.URL.Query().Get("action") == "tee-attestation" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"success":true,"enabled":false,"available":false}`))
 			return
 		}
 		once.Do(func() { close(transferStarted) })

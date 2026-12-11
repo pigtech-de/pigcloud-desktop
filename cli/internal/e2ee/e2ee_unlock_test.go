@@ -138,7 +138,6 @@ func resetKeyCaches() {
 	defaultSession.parentKey = nil
 	defaultSession.signingPub = nil
 	defaultSession.signingPriv = nil
-	defaultSession.teeEnclaveKeySet = nil
 }
 
 func requireNonInteractiveStdin(t *testing.T) {

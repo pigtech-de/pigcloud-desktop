@@ -24,7 +24,7 @@ import (
 
 func isMutatingIPC(action string) bool {
 	switch action {
-	case "pin", "unpin", "flush", "clean", "resolve", "retry", "release":
+	case "pin", "unpin", "flush", "clean", "resolve", "retry", "release", "confirm":
 		return true
 	}
 	return false

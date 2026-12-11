@@ -97,6 +97,7 @@ const (
 
 func init() {
 	cobra.OnInitialize(initConfig)
+	e2ee.Warn = output.PrintError
 
 	rootCmd.Run = func(cmd *cobra.Command, args []string) {
 		if !config.IsLoggedIn() && !output.IsQuiet() {

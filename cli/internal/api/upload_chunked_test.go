@@ -29,16 +29,15 @@ const cloudflare413 = `<html><head><title>413 Request Entity Too Large</title></
 type edgeCappedServer struct {
 	mu sync.Mutex
 
-	edgeCap         int64
-	originStatus    int
-	originBody      string
-	finalizeBody    string
-	finalizeStatus  int
-	finalizePending int
-	finalizeBusy    int
-	finalizeSpent   int
-	finalizeCalls   int
-	finalizeTimes   []time.Time
+	edgeCap            int64
+	originStatus       int
+	originBody         string
+	finalizeBody       string
+	finalizeStatus     int
+	finalizeSpent      int
+	finalizeRetryAfter string
+	finalizeCalls      int
+	finalizeTimes      []time.Time
 	chunkFailIndex int
 	chunkFailBody  string
 
@@ -174,21 +173,13 @@ func (s *edgeCappedServer) serveChunk(w http.ResponseWriter, r *http.Request) {
 		s.finalizeTimes = append(s.finalizeTimes, time.Now())
 		if s.finalizeSpent > 0 {
 			s.finalizeSpent--
-			w.Header().Set("Retry-After", "1")
+			retryAfter := s.finalizeRetryAfter
+			if retryAfter == "" {
+				retryAfter = "1"
+			}
+			w.Header().Set("Retry-After", retryAfter)
 			w.WriteHeader(http.StatusTooManyRequests)
 			io.WriteString(w, `{"success":false,"errorCode":"rate_limited","retryAfter":1,"bucket":"tee_scan","error":"Hourly upload limit reached."}`)
-			return
-		}
-		if s.finalizePending > 0 {
-			s.finalizePending--
-			w.WriteHeader(http.StatusAccepted)
-			io.WriteString(w, `{"success":false,"errorCode":"scan_pending","pending":true,"retryAfterMs":5,"error":"still scanning"}`)
-			return
-		}
-		if s.finalizeBusy > 0 {
-			s.finalizeBusy--
-			w.WriteHeader(http.StatusTooManyRequests)
-			io.WriteString(w, `{"success":false,"errorCode":"scanner_busy","error":"scanner busy"}`)
 			return
 		}
 		if s.finalizeBody != "" {
@@ -300,7 +291,6 @@ func e2eeUploadOpts() map[string]string {
 		"_original_name":     "report.pdf",
 		"sealed_key":         "c2VhbGVk",
 		"encryption_meta":    "bWV0YQ==",
-		"tee_sealed_key":     "dGVl",
 		"plaintext_hmac":     "aG1hYw==",
 		"e2ee_display_name":  "ZGlzcGxheQ==",
 		"e2ee_path_token":    "deadbeef",
@@ -359,7 +349,6 @@ func TestUploadChunksPastEdgeBodyCap(t *testing.T) {
 		"csrf_token":           "csrf-token-1",
 		"e2ee_sealed_key":      "c2VhbGVk",
 		"e2ee_encryption_meta": "bWV0YQ==",
-		"e2ee_tee_sealed_key":  "dGVl",
 		"e2ee_plaintext_hmac":  "aG1hYw==",
 		"e2ee_display_name":    "ZGlzcGxheQ==",
 		"e2ee_path_token":      "deadbeef",
@@ -477,105 +466,16 @@ func TestUploadClassifiesChunkedRejectionsFromBody(t *testing.T) {
 	})
 }
 
-func TestChunkedFinalizeWaitsOutTheScan(t *testing.T) {
-	savedSingle, savedChunk, savedWait := uploadSingleBodyMaxBytes, uploadChunkSize, scanPendingMaxWait
+func TestSpentScanBudgetPastTheInlineWaitReturnsTheHintUnlessTheCallerOptsIn(t *testing.T) {
+	savedSingle, savedChunk := uploadSingleBodyMaxBytes, uploadChunkSize
 	uploadSingleBodyMaxBytes, uploadChunkSize = 1<<10, 4<<10
-	defer func() {
-		uploadSingleBodyMaxBytes, uploadChunkSize, scanPendingMaxWait = savedSingle, savedChunk, savedWait
-	}()
-
-	t.Run("polls until the verdict lands", func(t *testing.T) {
-		client, srv := newEdgeCappedServer(t, 0)
-		srv.finalizePending = 3
-		localPath, want := writeRandomFile(t, 16<<10)
-
-		resp, err := client.Upload(context.Background(), localPath, "/dst", nil, e2eeUploadOpts())
-		if err != nil || resp == nil || !resp.Success {
-			t.Fatalf("a scan that finishes must commit: resp=%+v err=%v", resp, err)
-		}
-		if srv.finalizeCalls != 4 {
-			t.Errorf("finalize must be resent once per 202 and once to settle, got %d", srv.finalizeCalls)
-		}
-		if ids := srv.distinctChunkIDs(); len(ids) != 1 {
-			t.Errorf("a pending scan must not reopen the staging session, saw %d sessions", len(ids))
-		}
-		if !bytes.Equal(srv.committed, want) {
-			t.Errorf("the settled finalize must commit the parts already staged")
-		}
-	})
-
-	t.Run("gives up on the wall clock as a transient failure", func(t *testing.T) {
-		scanPendingMaxWait = 0
-		client, srv := newEdgeCappedServer(t, 0)
-		srv.finalizePending = 100
-		localPath, _ := writeRandomFile(t, 16<<10)
-
-		_, err := client.Upload(context.Background(), localPath, "/dst", nil, e2eeUploadOpts())
-		if err == nil || !IsTransient(err) {
-			t.Fatalf("an unfinished scan is retried later by the caller, not latched: %v", err)
-		}
-		if srv.finalizeCalls > 2 {
-			t.Errorf("an expired deadline must stop polling, got %d finalizes", srv.finalizeCalls)
-		}
-	})
-}
-
-func TestChunkedFinalizeWaitsOutAScannerShed(t *testing.T) {
-	savedSingle, savedChunk, savedWait, savedDefault := uploadSingleBodyMaxBytes, uploadChunkSize, scanPendingMaxWait, scanPendingDefaultWait
-	uploadSingleBodyMaxBytes, uploadChunkSize = 1<<10, 4<<10
-	scanPendingDefaultWait = time.Millisecond
-	defer func() {
-		uploadSingleBodyMaxBytes, uploadChunkSize = savedSingle, savedChunk
-		scanPendingMaxWait, scanPendingDefaultWait = savedWait, savedDefault
-	}()
-
-	t.Run("resends the same finalize until the scanner takes it", func(t *testing.T) {
-		fastUploadRetries(t)
-		client, srv := newEdgeCappedServer(t, 0)
-		srv.finalizeBusy = 1
-		localPath, want := writeRandomFile(t, 16<<10)
-
-		resp, err := client.Upload(context.Background(), localPath, "/dst", nil, e2eeUploadOpts())
-		if err != nil || resp == nil || !resp.Success {
-			t.Fatalf("a shed must be waited out, not latched: resp=%+v err=%v", resp, err)
-		}
-		if srv.finalizeCalls != 2 {
-			t.Errorf("one shed must cost exactly one resend, not a rate-limit ladder, got %d finalizes", srv.finalizeCalls)
-		}
-		if ids := srv.distinctChunkIDs(); len(ids) != 1 {
-			t.Errorf("a shed must not reopen the staging session, saw %d sessions", len(ids))
-		}
-		if !bytes.Equal(srv.committed, want) {
-			t.Errorf("the settled finalize must commit the parts already staged")
-		}
-	})
-
-	t.Run("gives up on the wall clock as a transient failure", func(t *testing.T) {
-		fastUploadRetries(t)
-		scanPendingMaxWait = 0
-		client, srv := newEdgeCappedServer(t, 0)
-		srv.finalizeBusy = 100
-		localPath, _ := writeRandomFile(t, 16<<10)
-
-		_, err := client.Upload(context.Background(), localPath, "/dst", nil, e2eeUploadOpts())
-		if err == nil || !IsTransient(err) {
-			t.Fatalf("a scanner that stays busy is retried later by the caller, not latched: %v", err)
-		}
-	})
-}
-
-func TestSpentScanBudgetPastTheScanWaitReturnsTheHintUnlessTheCallerOptsIn(t *testing.T) {
-	savedSingle, savedChunk, savedWait := uploadSingleBodyMaxBytes, uploadChunkSize, scanPendingMaxWait
-	uploadSingleBodyMaxBytes, uploadChunkSize = 1<<10, 4<<10
-	scanPendingMaxWait = 500 * time.Millisecond
-	defer func() {
-		uploadSingleBodyMaxBytes, uploadChunkSize, scanPendingMaxWait = savedSingle, savedChunk, savedWait
-	}()
+	defer func() { uploadSingleBodyMaxBytes, uploadChunkSize = savedSingle, savedChunk }()
 
 	t.Run("a default client hands the wait back to its queue", func(t *testing.T) {
 		fastUploadRetries(t)
 		client, srv := newEdgeCappedServer(t, 0)
 		srv.finalizeSpent = 1
+		srv.finalizeRetryAfter = "3600"
 		localPath, _ := writeRandomFile(t, 16<<10)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -586,8 +486,8 @@ func TestSpentScanBudgetPastTheScanWaitReturnsTheHintUnlessTheCallerOptsIn(t *te
 			t.Errorf("a serial caller was held %v inside Upload; it must park the item instead", elapsed)
 		}
 		wait, spent := ScanBudgetWait(err)
-		if !spent || wait != time.Second {
-			t.Fatalf("want the spent-budget error carrying the 1s hint, got wait=%v spent=%v err=%v", wait, spent, err)
+		if !spent || wait != time.Hour {
+			t.Fatalf("want the spent-budget error carrying the 1h hint, got wait=%v spent=%v err=%v", wait, spent, err)
 		}
 		if srv.finalizeCalls != 1 {
 			t.Errorf("got %d finalizes, want the one refusal and no inline resend", srv.finalizeCalls)

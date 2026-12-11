@@ -1,5 +1,11 @@
 package cache
 
+import (
+	"database/sql"
+	"errors"
+	"slices"
+)
+
 func (d *DB) LocalContentState(id int64) (current, baseline, remoteEtag string, err error) {
 	err = d.db.QueryRow("SELECT local_hash, COALESCE(NULLIF(local_hash, ''), download_baseline_hash), local_remote_etag FROM inodes WHERE id = ?", id).Scan(&current, &baseline, &remoteEtag)
 	return
@@ -24,7 +30,7 @@ const treeScope = `(remote_path = ? OR substr(remote_path, 1, length(?) + 1) = ?
 func (d *DB) TreeSettled(remotePath string) bool {
 	var n int
 	err := d.db.QueryRow(`SELECT COUNT(*) FROM inodes WHERE `+treeScope+` AND (dirty = 1 OR sync_status != 'synced'
-		OR id IN (SELECT inode_id FROM writeback_queue WHERE status IN ('pending', 'in_progress')))`,
+		OR id IN (SELECT inode_id FROM writeback_queue WHERE status IN ('pending', 'in_progress', 'held')))`,
 		remotePath, remotePath, remotePath).Scan(&n)
 	return err == nil && n == 0
 }
@@ -91,7 +97,7 @@ func (d *DB) RenamePendingFor(nodeID string) bool {
 func (d *DB) CancelPendingWriteback(inodeID int64, action string) bool {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
-	res, err := d.db.Exec("DELETE FROM writeback_queue WHERE inode_id = ? AND action = ? AND status = 'pending'", inodeID, action)
+	res, err := d.db.Exec("DELETE FROM writeback_queue WHERE inode_id = ? AND action = ? AND status IN ('pending', 'held')", inodeID, action)
 	if err != nil {
 		return false
 	}
@@ -131,10 +137,26 @@ func (d *DB) GetMeta(key string) string {
 	return value
 }
 
+func (d *DB) MetaValue(key string) (string, error) {
+	var value string
+	err := d.db.QueryRow("SELECT value FROM meta WHERE key = ?", key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return value, err
+}
+
 func (d *DB) SetMeta(key, value string) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 	_, err := d.db.Exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value)
+	return err
+}
+
+func (d *DB) DeleteMetaIf(key, value string) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	_, err := d.db.Exec("DELETE FROM meta WHERE key = ? AND value = ?", key, value)
 	return err
 }
 
@@ -148,14 +170,10 @@ func (d *DB) SetMassDeleteHeld(source string, ids []int64) {
 }
 
 func (d *DB) MassDeleteHeld() int {
-	return len(d.heldUnion(false))
+	return len(d.MassDeleteHeldIDs())
 }
 
-func (d *DB) TakeMassDeleteHeld() []int64 {
-	return d.heldUnion(true)
-}
-
-func (d *DB) heldUnion(clear bool) []int64 {
+func (d *DB) MassDeleteHeldIDs() []int64 {
 	d.heldMu.Lock()
 	defer d.heldMu.Unlock()
 	seen := map[int64]bool{}
@@ -168,10 +186,19 @@ func (d *DB) heldUnion(clear bool) []int64 {
 			}
 		}
 	}
-	if clear {
-		d.massHeld = nil
-	}
 	return ids
+}
+
+func (d *DB) ForgetMassDeleteHeld(ids []int64) {
+	gone := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		gone[id] = true
+	}
+	d.heldMu.Lock()
+	defer d.heldMu.Unlock()
+	for source, list := range d.massHeld {
+		d.massHeld[source] = slices.DeleteFunc(slices.Clone(list), func(id int64) bool { return gone[id] })
+	}
 }
 
 func (d *DB) SetRemoteVersion(id int64, etag string) error {

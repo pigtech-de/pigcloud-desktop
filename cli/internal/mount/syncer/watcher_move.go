@@ -93,7 +93,10 @@ func (w *Watcher) claimMove(localPath string, info os.FileInfo) bool {
 	item, ok := w.vanished[identity]
 	if ok {
 		delete(w.vanished, identity)
-		delete(w.pending, item.localPath)
+		if _, queued := w.pending[item.localPath]; queued {
+			delete(w.pending, item.localPath)
+			countDown(w.awaiting, item.localPath)
+		}
 	}
 	w.mu.Unlock()
 	if !ok || item.localPath == localPath {

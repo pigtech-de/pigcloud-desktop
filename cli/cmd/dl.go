@@ -401,22 +401,27 @@ func runZipDownload(ctx context.Context, resolvedPath, localPath string) {
 
 		decryptDownloadedFile(tmpPath, dlResult)
 
-		data, err := os.ReadFile(tmpPath)
-		os.Remove(tmpPath)
+		src, err := os.Open(tmpPath)
 		if err != nil {
 			output.PrintError("Failed to read temp file: " + err.Error())
+			os.Remove(tmpPath)
 			failed++
 			continue
 		}
 
 		w, err := zipWriter.Create(f.relPath)
 		if err != nil {
+			src.Close()
+			os.Remove(tmpPath)
 			output.PrintError("Failed to add to zip: " + err.Error())
 			failed++
 			continue
 		}
-		if _, err := w.Write(data); err != nil {
-			output.PrintError("Failed to write to zip: " + err.Error())
+		_, copyErr := io.Copy(w, src)
+		src.Close()
+		os.Remove(tmpPath)
+		if copyErr != nil {
+			output.PrintError("Failed to write to zip: " + copyErr.Error())
 			failed++
 			continue
 		}

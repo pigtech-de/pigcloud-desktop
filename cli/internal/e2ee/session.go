@@ -3,7 +3,6 @@ package e2ee
 import (
 	"bytes"
 	"sync"
-	"time"
 
 	"pigcloud/internal/crypto"
 )
@@ -27,15 +26,13 @@ func fault(message string, cause error) *Fault {
 }
 
 var (
-	ErrNoEncryptionKeys     = &Fault{Message: "No encryption keys configured. Run 'pc li' to set up encryption."}
-	ErrDeviceKeysLost       = &Fault{Message: "Encryption keys unavailable (device keychain locked or reset). Run 'pc login' again."}
-	ErrKeysLocked           = &Fault{Message: "Keys are locked. Run 'pc uk' to unlock."}
-	ErrWrongPassword        = &Fault{Message: "Wrong password"}
-	ErrNoSigningKeys        = &Fault{Message: "Signing keys not configured for this account. Open the web app to complete E2EE setup."}
-	ErrSigningUnlockFailed  = &Fault{Message: "Failed to unlock signing keys. Re-run 'pc uk' to refresh, then retry."}
-	ErrScannerUnreachable   = &Fault{Message: "Security scanner is not reachable. Please try again shortly."}
-	ErrNoKeychainForDevice  = &Fault{Message: "no OS keychain available to hold the device key"}
-	ErrScannerRefusedUpload = &Fault{Message: "Security scanner refused"}
+	ErrNoEncryptionKeys    = &Fault{Message: "No encryption keys configured. Run 'pc li' to set up encryption."}
+	ErrDeviceKeysLost      = &Fault{Message: "Encryption keys unavailable (device keychain locked or reset). Run 'pc login' again."}
+	ErrKeysLocked          = &Fault{Message: "Keys are locked. Run 'pc uk' to unlock."}
+	ErrWrongPassword       = &Fault{Message: "Wrong password"}
+	ErrNoSigningKeys       = &Fault{Message: "Signing keys not configured for this account. Open the web app to complete E2EE setup."}
+	ErrSigningUnlockFailed = &Fault{Message: "Failed to unlock signing keys. Re-run 'pc uk' to refresh, then retry."}
+	ErrNoKeychainForDevice = &Fault{Message: "no OS keychain available to hold the device key"}
 )
 
 type AgentKeys struct {
@@ -77,13 +74,6 @@ type Session struct {
 
 	signingPub  *crypto.SigningPublicKeySet
 	signingPriv *crypto.SigningPrivateKeySet
-
-	teeEnclaveKeySet           *crypto.PublicKeySet
-	teeScannerDisabledByServer bool
-	teeEnclaveKeyRefusal       error
-	teeKeysFetch               *teeKeysCall
-	teeKeysEpoch               uint64
-	teeStaleCheckedAt          time.Time
 }
 
 func NewSession(keyAgent KeyAgent, prompter PasswordPrompter) *Session {

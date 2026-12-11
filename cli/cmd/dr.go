@@ -44,6 +44,14 @@ type doctorCheck struct {
 	Detail string `json:"detail"`
 }
 
+func (c doctorCheck) fails() bool {
+	switch c.Status {
+	case "ok", "warn", "info":
+		return false
+	}
+	return true
+}
+
 func runDoctor() {
 	var checks []doctorCheck
 	add := func(name, status, detail string) {
@@ -146,7 +154,7 @@ func runDoctor() {
 
 	failed := false
 	for _, c := range checks {
-		if c.Status == "fail" {
+		if c.fails() {
 			failed = true
 		}
 	}
@@ -161,12 +169,12 @@ func runDoctor() {
 		fmt.Printf("PigCloud CLI v%s\n\n", versionInfo.Version)
 		for _, c := range checks {
 			var mark string
-			switch c.Status {
-			case "ok":
+			switch {
+			case c.Status == "ok":
 				mark = color.GreenString("✓")
-			case "warn":
+			case c.Status == "warn":
 				mark = color.YellowString("!")
-			case "fail":
+			case c.fails():
 				mark = color.RedString("✗")
 			default:
 				mark = color.HiBlackString("-")

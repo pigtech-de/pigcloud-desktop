@@ -97,7 +97,9 @@ func runUpload(localPath, remotePath string) {
 	}
 
 	if stat.IsDir() {
-		runRecursiveUpload(ctx, localPath, remotePath)
+		if !runRecursiveUpload(ctx, localPath, remotePath) {
+			ExitWithError()
+		}
 		return
 	}
 
@@ -183,9 +185,6 @@ func runUpload(localPath, remotePath string) {
 			"_original_name":  fileName,
 		}
 		applyPreserveTimestamps(e2eeOpts, stat, localPath)
-		if sealed.TeeSealedKeyB64 != "" {
-			e2eeOpts["tee_sealed_key"] = sealed.TeeSealedKeyB64
-		}
 		if sealed.PlaintextHmacHex != "" {
 			e2eeOpts["plaintext_hmac"] = sealed.PlaintextHmacHex
 		}
@@ -222,14 +221,11 @@ func runUpload(localPath, remotePath string) {
 
 	bar := progress.NewBar(fileSize, "Uploading "+fileName)
 
-	var resp *api.Response
-	sealed, resp, err = sendResealingOnce(ctx, fileName, sealed, seal, func() (*api.Response, error) {
-		return e2ee.SendCreate(func() (*api.Response, error) {
-			return uploadHonouringRateLimit(ctx, client, &rateLimitGate{}, fileName, uploadPath, resolvedPath, func(sent, total int64) {
-				bar.Set64(sent)
-			}, e2eeOpts)
-		}, remint)
-	})
+	resp, err := e2ee.SendCreate(func() (*api.Response, error) {
+		return uploadHonouringRateLimit(ctx, client, &rateLimitGate{}, fileName, uploadPath, resolvedPath, func(sent, total int64) {
+			bar.Set64(sent)
+		}, e2eeOpts)
+	}, remint)
 
 	bar.Finish()
 
@@ -270,7 +266,7 @@ type fileEntry struct {
 	size      int64
 }
 
-func runRecursiveUpload(ctx context.Context, localDir, remotePath string) {
+func runRecursiveUpload(ctx context.Context, localDir, remotePath string) bool {
 	resolvedRemote := cmdutil.ResolvePath(remotePath)
 	absLocal, err := filepath.Abs(localDir)
 	if err != nil {
@@ -310,7 +306,7 @@ func runRecursiveUpload(ctx context.Context, localDir, remotePath string) {
 
 	if len(files) == 0 {
 		output.PrintWarning("Directory is empty, nothing to upload.")
-		return
+		return true
 	}
 
 	fmt.Printf("Uploading %d files (%s) from %s to %s\n",
@@ -344,16 +340,19 @@ func runRecursiveUpload(ctx context.Context, localDir, remotePath string) {
 	s, f, sk := uploader.counts()
 	if !GetQuietOutput() {
 		fmt.Println()
-		msg := fmt.Sprintf("Uploaded %d files to %s", s, remoteRoot)
-		if sk > 0 {
-			msg += fmt.Sprintf(", %d skipped", sk)
-		}
-		if f > 0 {
-			output.PrintWarning(msg + fmt.Sprintf(", %d failed", f))
-		} else {
-			output.PrintSuccess(msg)
-		}
 	}
+	msg := fmt.Sprintf("Uploaded %d files to %s", s, remoteRoot)
+	if sk > 0 {
+		msg += fmt.Sprintf(", %d skipped", sk)
+	}
+	if f > 0 {
+		output.PrintWarning(msg + fmt.Sprintf(", %d failed", f))
+		return false
+	}
+	if !GetQuietOutput() {
+		output.PrintSuccess(msg)
+	}
+	return true
 }
 
 type recursiveUploader struct {
@@ -463,9 +462,6 @@ func (u *recursiveUploader) sealForUpload(f fileEntry, remoteFilePath string) (*
 	if fileStat, statErr := os.Stat(f.localPath); statErr == nil {
 		applyPreserveTimestamps(opts, fileStat, f.localPath)
 	}
-	if sealed.TeeSealedKeyB64 != "" {
-		opts["tee_sealed_key"] = sealed.TeeSealedKeyB64
-	}
 	if sealed.PlaintextHmacHex != "" {
 		opts["plaintext_hmac"] = sealed.PlaintextHmacHex
 	}
@@ -493,32 +489,6 @@ func (u *recursiveUploader) sealForUpload(f fileEntry, remoteFilePath string) (*
 		uploadSize = encStat.Size()
 	}
 	return sealed, uploadSize, opts
-}
-
-const staleTeeSealNotice = "the scanner's sealing key changed, sealing the file again"
-
-var teeSealWentStale = e2ee.TeeSealWentStale
-
-func sendResealingOnce(ctx context.Context, label string, sealed *e2ee.UploadArtifacts, reseal func() *e2ee.UploadArtifacts, send func() (*api.Response, error)) (*e2ee.UploadArtifacts, *api.Response, error) {
-	resp, err := send()
-	if sealed == nil {
-		return nil, resp, err
-	}
-	stale, refusal := teeSealWentStale(ctx, err, sealed.TeeKeySet)
-	if refusal != nil {
-		return sealed, nil, fmt.Errorf("security scanner refused: %w", refusal)
-	}
-	if !stale {
-		return sealed, resp, err
-	}
-	os.Remove(sealed.EncryptedPath)
-	output.PrintWarning(label + ": " + staleTeeSealNotice)
-	next := reseal()
-	if next == nil {
-		return nil, nil, err
-	}
-	resp, err = send()
-	return next, resp, err
 }
 
 func (u *recursiveUploader) uploadOne(i int, f fileEntry) {
@@ -568,27 +538,16 @@ func (u *recursiveUploader) uploadOne(i int, f fileEntry) {
 
 	bar := progress.NewBar(uploadSize, label)
 
-	reseal := func() *e2ee.UploadArtifacts {
-		next, _, opts := u.sealForUpload(f, remoteFilePath)
-		if next != nil {
-			uploadPath, e2eeOpts = next.EncryptedPath, opts
-		}
-		return next
-	}
-	var resp *api.Response
-	var err error
 	var remint func() error
 	if u.dirs != nil && u.dirs.parentKey != nil {
 		mint := mintInto(u.dirs.ids[remoteParentDir(remoteFilePath)], u.dirs.parentKey)
 		remint = func() error { return mint(e2eeOpts) }
 	}
-	sealed, resp, err = sendResealingOnce(u.ctx, f.relPath, sealed, reseal, func() (*api.Response, error) {
-		return e2ee.SendCreate(func() (*api.Response, error) {
-			return uploadHonouringRateLimit(u.ctx, u.client, &u.rateGate, f.relPath, uploadPath, remoteParentDir(remoteFilePath), func(sent, total int64) {
-				bar.Set64(sent)
-			}, e2eeOpts)
-		}, remint)
-	})
+	resp, err := e2ee.SendCreate(func() (*api.Response, error) {
+		return uploadHonouringRateLimit(u.ctx, u.client, &u.rateGate, f.relPath, uploadPath, remoteParentDir(remoteFilePath), func(sent, total int64) {
+			bar.Set64(sent)
+		}, e2eeOpts)
+	}, remint)
 
 	bar.Finish()
 	removeSealed()

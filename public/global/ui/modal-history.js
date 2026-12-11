@@ -14,8 +14,12 @@
     function restoreState() {
         return restoreStateFn ? restoreStateFn() : {path: location.pathname};
     }
+    let fragmentFn = null;
+    function setFragmentProvider(fn) {
+        fragmentFn = typeof fn === 'function' ? fn : null;
+    }
     function routeUrl(route) {
-        return location.pathname + location.search + '#!' + route;
+        return location.pathname + location.search + (fragmentFn ? fragmentFn('!' + route) : '#!' + route);
     }
     function onModalEntry() {
         return !!(history.state && history.state.modal);
@@ -114,7 +118,7 @@
             history.replaceState(history.state, '', route ? routeUrl(route) : (below || baseUrl()));
         }
     }
-    window.PigcloudModalHistory = {push, pop, popThrough, reflect, setBaseUrlProvider, ownsEntry, isForward, topModal};
+    window.PigcloudModalHistory = {push, pop, popThrough, reflect, setBaseUrlProvider, setFragmentProvider, ownsEntry, isForward, topModal};
     window.pushModalState = push;
     window.popModalState = pop;
 })();

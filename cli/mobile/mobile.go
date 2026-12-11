@@ -421,7 +421,7 @@ func (s *Session) Upload(requestJSON string, sink ProgressSink) (out string, err
 		return failedUpload(blown, cursor)
 	}
 	if err != nil {
-		return failedUpload(err, s.dropStaleSeal(ctx, err, cursor))
+		return failedUpload(err, cursor)
 	}
 	if resp == nil || !resp.Success {
 		message := "upload refused"
@@ -431,8 +431,7 @@ func (s *Session) Upload(requestJSON string, sink ProgressSink) (out string, err
 		if resp == nil {
 			return failedUpload(errors.New(message), cursor)
 		}
-		refused := refusalError(resp, message)
-		return failedUpload(refused, s.dropStaleSeal(ctx, refused, cursor))
+		return failedUpload(refusalError(resp, message), cursor)
 	}
 	nodeID := uploadedNodeID(resp.Raw)
 	if nodeID == "" {
@@ -441,16 +440,6 @@ func (s *Session) Upload(requestJSON string, sink ProgressSink) (out string, err
 
 	os.Remove(cursor.EncryptedPath)
 	return encodeJSON(uploadResult{OK: true, Message: resp.Message, Bytes: cursor.TotalBytes, NodeID: nodeID})
-}
-
-func (s *Session) dropStaleSeal(ctx context.Context, cause error, cursor *uploadCursor) *uploadCursor {
-	var apiErr *api.APIError
-	if cursor == nil || !errors.As(cause, &apiErr) || apiErr.Code != api.UploadCodeScannerKeyStale {
-		return cursor
-	}
-	_, _ = s.keys.TeeSealWentStale(ctx, cause, nil)
-	os.Remove(cursor.EncryptedPath)
-	return nil
 }
 
 type sinkGuard struct {
@@ -544,6 +533,7 @@ func (s *Session) resumeOrPrepare(ctx context.Context, req *uploadRequest) (*upl
 			if cursor.Options == nil {
 				cursor.Options = map[string]string{}
 			}
+			delete(cursor.Options, "tee_sealed_key")
 			if err := s.mintUploadRef(ctx, cursor.Options, cursor.RemoteDir); err != nil {
 				return &cursor, err
 			}
@@ -569,9 +559,6 @@ func (s *Session) resumeOrPrepare(ctx context.Context, req *uploadRequest) (*upl
 		"encryption_meta":        artifacts.EncMetaB64,
 		"_original_name":         req.FileName,
 		"upload_idempotency_key": api.NewUploadIdempotencyKey(),
-	}
-	if artifacts.TeeSealedKeyB64 != "" {
-		options["tee_sealed_key"] = artifacts.TeeSealedKeyB64
 	}
 	if artifacts.PlaintextHmacHex != "" {
 		options["plaintext_hmac"] = artifacts.PlaintextHmacHex

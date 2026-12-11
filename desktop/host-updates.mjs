@@ -1,7 +1,8 @@
 import {RELEASE_URL, UPDATE_FEED} from './host-policy.mjs';
+import {STOP_BUDGET_MS} from './core/supervisor.mjs';
 
 export const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
-export const STOP_DEADLINE = 30000;
+export const STOP_DEADLINE = STOP_BUDGET_MS + 15000;
 const NO_RELEASE = new Set(['ERR_UPDATER_NO_PUBLISHED_VERSIONS', 'ERR_UPDATER_LATEST_VERSION_NOT_FOUND']);
 
 function noRelease(error) {
@@ -43,11 +44,22 @@ export function compareVersions(left, right) {
     return 0;
 }
 
+function transferring(status) {
+    if (!status || status.rootLost || status.authRefused) return false;
+    if ([status.uploadsInFlight, status.downloadsInFlight].some(count => Number.isSafeInteger(count) && count > 0)) return true;
+    return (status.pendingCount || 0) - (status.deferredCount || 0) - (status.conflictHeld || 0) > 0;
+}
+
 export function syncBusy(snapshot) {
     if (!snapshot) return false;
     if (['starting', 'stopping'].includes(snapshot.state)) return true;
-    return (snapshot.pairs || []).some(pair => ['starting', 'stopping'].includes(pair.state)
-        || (pair.status?.pendingCount || 0) > 0);
+    return (snapshot.pairs || []).some(pair => ['starting', 'stopping'].includes(pair.state) || transferring(pair.status));
+}
+
+export async function stopSyncForUpdate({available, stop, liveMounts}) {
+    if (available()) return stop();
+    if (await liveMounts() > 0) throw new Error('update_sync_alive');
+    return {ok: true};
 }
 
 export function selfInstallable(platform = process.platform, env = process.env) {
@@ -63,6 +75,7 @@ export function createUpdates({updater, currentVersion, packaged = true, onChang
     let percent = 0;
     let code = '';
     let waiting = false;
+    let requested = false;
     let downloaded = '';
     let allowPrerelease = false;
     const prereleaseBuild = (parseVersion(currentVersion)?.pre.length ?? 0) > 0;
@@ -85,7 +98,8 @@ export function createUpdates({updater, currentVersion, packaged = true, onChang
         publish();
     };
     const bounded = (work, reason) => new Promise((resolve, reject) => {
-        const handle = limit(() => reject(new Error(reason)), stopDeadline);
+        const deadline = typeof stopDeadline === 'function' ? stopDeadline() : stopDeadline;
+        const handle = limit(() => reject(new Error(reason)), deadline);
         handle?.unref?.();
         Promise.resolve(work).then(resolve, reject).finally(() => release(handle));
     });
@@ -112,8 +126,8 @@ export function createUpdates({updater, currentVersion, packaged = true, onChang
             }
             if (state === 'installing') return;
             if (state === 'downloading' && version === candidate) return;
+            if (candidate !== version) requested = false;
             move('available', {version: candidate});
-            if (installable) updater.downloadUpdate().catch(() => {});
         });
         updater.on('download-progress', progress => {
             if (state === 'available' || state === 'downloading') {
@@ -129,6 +143,7 @@ export function createUpdates({updater, currentVersion, packaged = true, onChang
         });
         updater.on('error', error => {
             if (state === 'installing') return;
+            requested = false;
             if (noRelease(error) && !downloaded) {
                 move('idle');
                 return;
@@ -139,7 +154,17 @@ export function createUpdates({updater, currentVersion, packaged = true, onChang
     }
 
     async function install() {
-        if (!downloaded || !installable) throw new Error('No update is ready to install.');
+        if (!installable) throw new Error('No update is ready to install.');
+        if (!downloaded) {
+            if (state !== 'available' && state !== 'downloading') throw new Error('No update is ready to install.');
+            if (!requested) {
+                requested = true;
+                waiting = true;
+                publish();
+                updater.downloadUpdate().catch(() => {});
+            }
+            return {ok: true, waiting: true};
+        }
         if (busy()) {
             waiting = true;
             publish();

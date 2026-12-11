@@ -1,12 +1,23 @@
 import { randomUUID } from 'node:crypto';
+import net from 'node:net';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ConfigStore, normalizeRemote, normalizeLocal } from './config.mjs';
+import { ConfigStore, normalizeRemote, normalizeLocal, closeKeepsRunning } from './config.mjs';
 import { locateCli, CliRunner } from './cli.mjs';
-import { readAccount, listRegistry, findPairEntry, DESKTOP_ENDPOINT } from './registry.mjs';
+import { readAccount, listRegistry, findPairEntry, canonicalEndpoint, DESKTOP_ENDPOINT } from './registry.mjs';
 import { requestDaemon } from './ipc.mjs';
+import { statusDetail, MOUNT_PROTOCOL } from './wire.mjs';
 import { SyncError, publicError, requireObject, requireString } from './errors.mjs';
 
 const STATE_RANK = ['stopped', 'running', 'starting', 'locked', 'mismatch', 'stale', 'failed', 'notConfigured', 'noCli', 'unsupportedEndpoint'];
+export const STOP_ATTEMPT_MS = 250;
+export const STOP_ATTEMPTS = 240;
+export const STOP_PING_TIMEOUT_MS = 2000;
+export const STOP_BUDGET_MS = STOP_ATTEMPT_MS * STOP_ATTEMPTS;
+export const POLL_TIMEOUT_MS = 5000;
+const PROBE_TTL_MS = 10 * 60 * 1000;
+const LOCKED_PROBE_TTL_MS = 30000;
 const COUNT_FIELDS = {
     pendingCount: 'pending_count', failedCount: 'failed_count', failedDownloadCount: 'failed_download_count',
     deferredCount: 'deferred_count', nextDueSeconds: 'next_due_seconds', cacheUsed: 'cache_used', cacheMax: 'cache_max',
@@ -16,14 +27,46 @@ const COUNT_FIELDS = {
 function projectStatus(raw) {
     const status = { online: raw.online === true, lastPoll: raw.last_poll || '', uptime: raw.uptime || '',
         watcherDegraded: raw.watcher_degraded === true,
-        watcherError: ['watch_limit', 'watch_failed'].includes(raw.watcher_error) ? raw.watcher_error : '' };
+        watcherError: ['watch_limit', 'watch_failed'].includes(raw.watcher_error) ? raw.watcher_error : '',
+        rootLost: raw.root_lost === true, authRefused: raw.auth_refused === true, holdError: raw.hold_error === true, conflictHeld: 0 };
     for (const [field, wire] of Object.entries(COUNT_FIELDS)) status[field] = Math.max(0, raw[wire] || 0);
-    return status;
+    return Object.assign(status, statusDetail(raw));
 }
 
-function preferences(config) {
-    return { launchOnStartup: config.launch_on_startup, minimizeToTray: config.minimize_to_tray,
+function preferences(config, platform) {
+    return { launchOnStartup: config.launch_on_startup, minimizeToTray: closeKeepsRunning(config, platform),
         allowPrerelease: config.allow_prerelease === true };
+}
+
+export function portOpen(port, timeoutMs, connect = net.createConnection) {
+    return new Promise(resolve => {
+        let socket = null;
+        let timer = null;
+        const done = value => {
+            clearTimeout(timer);
+            socket?.destroy();
+            resolve(value);
+        };
+        if (!Number.isInteger(port) || port < 1 || port > 65535) return done(false);
+        timer = setTimeout(() => done(true), timeoutMs);
+        try {
+            socket = connect({ host: '127.0.0.1', port });
+        } catch {
+            return done(false);
+        }
+        socket.once('connect', () => done(true));
+        socket.once('error', error => done(error?.code !== 'ECONNREFUSED'));
+    });
+}
+
+export function processState(pid, kill = process.kill.bind(process)) {
+    if (!Number.isInteger(pid) || pid <= 0) return 'unknown';
+    try {
+        kill(pid, 0);
+        return 'alive';
+    } catch (error) {
+        return error?.code === 'ESRCH' ? 'gone' : error?.code === 'EPERM' ? 'alive' : 'unknown';
+    }
 }
 
 export function createEngine(options) {
@@ -35,7 +78,10 @@ export class SyncSupervisor {
         locate = locateCli, runnerFactory = executable => new CliRunner(executable),
         accountReader = readAccount, registryReader = listRegistry, request = requestDaemon,
         platform = process.platform, applyPreferences = async () => null,
-        polling = true, wait = delay, stopAttempts = 240 } = {}) {
+        polling = true, wait = delay, stopAttempts = STOP_ATTEMPTS, stopAttemptMs = STOP_ATTEMPT_MS,
+        stopPingTimeoutMs = STOP_PING_TIMEOUT_MS, stopBudgetMs = STOP_BUDGET_MS, pollTimeoutMs = POLL_TIMEOUT_MS,
+        inspect = stat, probePort = portOpen } = {}) {
+        this.probePort = probePort;
         this.store = store;
         this.bundledCliPath = bundledCliPath;
         this.locate = locate;
@@ -48,6 +94,16 @@ export class SyncSupervisor {
         this.polling = polling;
         this.wait = wait;
         this.stopAttempts = stopAttempts;
+        this.stopAttemptMs = stopAttemptMs;
+        this.stopPingTimeoutMs = stopPingTimeoutMs;
+        this.stopBudgetMs = stopBudgetMs;
+        this.pollTimeoutMs = pollTimeoutMs;
+        this.inspect = inspect;
+        this.resumedKey = null;
+        this.attempted = new WeakSet();
+        this.updating = false;
+        this.statusPending = null;
+        this.statusTail = null;
         this.queue = Promise.resolve();
         this.listeners = new Set();
         this.pairs = [];
@@ -81,6 +137,7 @@ export class SyncSupervisor {
             await this.store.load();
             this.initialized = true;
             await this.refresh();
+            await this.resume();
             this.schedule();
             return this.snapshot();
         });
@@ -124,7 +181,8 @@ export class SyncSupervisor {
     }
 
     reconcile() {
-        this.pairs = this.store.current.pairs.map(config => {
+        const owner = this.account?.owner || '';
+        this.pairs = this.store.current.pairs.filter(config => !config.owner || config.owner === owner).map(config => {
             const previous = this.pairs.find(pair => normalizeRemote(pair.config.remote_path) === normalizeRemote(config.remote_path)
                 && normalizeLocal(pair.config.mount_point, this.platform) === normalizeLocal(config.mount_point, this.platform));
             if (previous) {
@@ -137,7 +195,7 @@ export class SyncSupervisor {
 
     async unlocked(force = false) {
         if (!this.runner || !this.account) return false;
-        if (!force && this.probe && Date.now() - this.probe.at < 30000) return this.probe.value;
+        if (!force && this.probe && Date.now() - this.probe.at < (this.probe.value ? PROBE_TTL_MS : LOCKED_PROBE_TTL_MS)) return this.probe.value;
         const value = await this.runner.probe();
         this.probe = { value, at: Date.now() };
         return value;
@@ -154,11 +212,14 @@ export class SyncSupervisor {
                 pair.state = 'stale';
                 pair.status = null;
             }
+            this.hostOnly = null;
             this.publish();
             return;
         }
         if (this.notice?.code === 'unavailable') this.notice = null;
-        for (const pair of this.pairs) {
+        let probing;
+        const observed = [];
+        await Promise.all(this.pairs.map(async pair => {
             pair.status = null;
             if (this.unsupportedEndpoint) pair.state = 'unsupportedEndpoint';
             else if (!this.runner) pair.state = 'noCli';
@@ -167,24 +228,150 @@ export class SyncSupervisor {
                 const entry = findPairEntry(entries, pair.config, this.account, this.platform);
                 if (!entry) {
                     const incompatible = entries.some(item => normalizeRemote(item.remote_path) === normalizeRemote(pair.config.remote_path));
-                    pair.state = incompatible ? 'mismatch' : await this.unlocked() ? 'stopped' : 'locked';
+                    pair.state = incompatible ? 'mismatch' : await (probing ??= this.unlocked()) ? 'stopped' : 'locked';
                 } else {
                     try {
-                        const raw = await this.request(entry, 'status');
+                        const raw = await this.bounded(this.request(entry, 'status'));
                         if (raw.mode !== 'sync' || normalizeRemote(raw.remote_path) !== normalizeRemote(pair.config.remote_path)
                             || normalizeLocal(raw.mount_point, this.platform) !== normalizeLocal(pair.config.mount_point, this.platform)) {
                             throw new SyncError('identityMismatch');
                         }
-                        pair.status = projectStatus(raw);
+                        const status = projectStatus(raw);
+                        const queued = status.pendingCount - status.deferredCount;
+                        if (queued > 0) status.conflictHeld = Math.min(queued, await this.conflictCount(entry));
+                        pair.status = status;
                         pair.state = 'running';
                         pair.error = null;
+                        this.attempted.add(pair);
+                        observed.push([pair, { run: true, owner: this.account.owner,
+                            held: status.rootLost || status.authRefused || status.holdError || undefined }]);
                     } catch (error) {
                         pair.state = error.code === 'identityMismatch' ? 'mismatch' : 'stale';
                     }
                 }
             }
-        }
+        }));
+        await this.remember(observed);
+        await this.countMounts(entries);
         this.publish();
+    }
+
+    async countMounts(entries) {
+        const shown = new Set();
+        for (const pair of this.account ? this.pairs : []) {
+            const entry = findPairEntry(entries, pair.config, this.account, this.platform);
+            if (entry && (pair.state === 'running' || pair.state === 'starting')) shown.add(entry);
+        }
+        const others = await this.liveEntries(entries.filter(entry => !shown.has(entry)));
+        const stoppablePairs = (this.account ? this.pairs : [])
+            .filter(pair => (pair.state === 'stale' || pair.state === 'mismatch') && findPairEntry(others, pair.config, this.account, this.platform))
+            .map(pair => pair.id);
+        this.hostOnly = { otherMounts: others.length, stoppableMounts: this.stopAllTargets(others).length, stoppablePairs };
+    }
+
+    async liveEntries(entries) {
+        const alive = await Promise.all(entries.map(async entry =>
+            processState(entry.pid) !== 'gone' && await this.probePort(entry.port, MOUNT_PROTOCOL.connectTimeoutMs)));
+        return entries.filter((_entry, index) => alive[index]);
+    }
+
+    async liveMountCount() {
+        let unreadable = 0;
+        const entries = await this.registryReader(this.store.directory, undefined, () => { unreadable++; });
+        return unreadable + (await this.liveEntries(entries)).length;
+    }
+
+    bounded(work) {
+        let timer;
+        const timeout = new Promise((_resolve, reject) => {
+            timer = setTimeout(() => reject(new SyncError('unavailable')), this.pollTimeoutMs);
+        });
+        return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    async conflictCount(entry) {
+        try {
+            const response = await this.bounded(this.request(entry, 'conflicts'));
+            return (response.files || []).filter(item => item.status === 'conflict').length;
+        } catch {
+            return 0;
+        }
+    }
+
+    async remember(changes) {
+        const patches = changes.filter(([pair, patch]) => this.pairs.includes(pair)
+            && Object.entries(patch).some(([key, value]) => pair.config[key] !== value));
+        if (!patches.length) return true;
+        const next = this.store.current.pairs.map(config => {
+            const patch = patches.find(([pair]) => pair.config === config)?.[1];
+            return patch ? { ...config, ...patch } : config;
+        });
+        try {
+            await this.store.savePairs(next);
+        } catch {
+            return false;
+        }
+        this.reconcile();
+        return true;
+    }
+
+    async stopEverywhere() {
+        if (!this.store.current.pairs.some(config => config.run)) return true;
+        try {
+            await this.store.savePairs(this.store.current.pairs.map(config => ({ ...config, run: config.run ? false : config.run })));
+        } catch {
+            return false;
+        }
+        this.reconcile();
+        return true;
+    }
+
+    async resume() {
+        if (this.updating || !this.account || !this.runner || this.resumedKey === this.accountKey || this.notice?.code === 'unavailable'
+            || this.pairs.some(pair => pair.state === 'locked')) return;
+        const due = [];
+        let waiting = false;
+        for (const pair of this.pairs) {
+            const { run, held, owner, sync_dir: syncDir, mount_point: mountPoint } = pair.config;
+            const folder = syncDir || mountPoint;
+            if (run !== true || held || owner !== this.account.owner || !folder || this.attempted.has(pair) || pair.state === 'running') continue;
+            if (pair.state !== 'stopped' || !await this.inspect(path.join(folder, '.pigcloud')).then(() => true, () => false)) {
+                waiting = true;
+                continue;
+            }
+            due.push(pair);
+        }
+        if (due.length && !await this.unlocked(true)) return;
+        if (!waiting) this.resumedKey = this.accountKey;
+        for (const pair of due) this.attempted.add(pair);
+        if (due.length) await this.launch(due);
+    }
+
+    async launch(items) {
+        this.notice = null;
+        const failures = [];
+        for (const item of items) {
+            item.state = 'starting';
+            item.error = null;
+            this.publish();
+            try {
+                await this.runner.start(item.config);
+            } catch (error) {
+                item.state = 'failed';
+                item.error = publicError(error);
+                failures.push({ pairId: item.id, error: item.error });
+            }
+        }
+        await this.refresh();
+        for (const item of items) {
+            if (item.state !== 'running' && !failures.some(failure => failure.pairId === item.id)) {
+                item.error = publicError(new SyncError('unavailable'));
+                failures.push({ pairId: item.id, error: item.error });
+            }
+        }
+        if (failures.length) this.notice = { code: 'startFailed', message: 'Some sync folders could not start.', failures };
+        this.publish();
+        return failures;
     }
 
     snapshot() {
@@ -196,7 +383,8 @@ export class SyncSupervisor {
         for (const pair of pairs) if (STATE_RANK.indexOf(pair.state) > STATE_RANK.indexOf(state)) state = pair.state;
         const result = { revision: this.store.revision, sequence: this.sequence, state,
             notice: this.notice || (this.store.notice ? publicError(new SyncError(this.store.notice)) : null),
-            cliAvailable: !!this.cliPath, accountOwner: this.account?.owner || '', pairs };
+            cliAvailable: !!this.cliPath, accountOwner: this.account?.owner || '', pairs,
+            hostOnly: this.hostOnly || { otherMounts: 0, stoppableMounts: 0, stoppablePairs: [] } };
         return structuredClone(result);
     }
 
@@ -219,16 +407,21 @@ export class SyncSupervisor {
     }
 
     status() {
-        return this.enqueue(async () => {
+        if (this.statusPending && this.queue === this.statusTail) return this.statusPending;
+        this.statusPending = this.enqueue(async () => {
+            this.statusPending = null;
             await this.refresh();
+            await this.resume();
             return this.snapshot();
         });
+        this.statusTail = this.queue;
+        return this.statusPending;
     }
 
     settings() {
         return { revision: this.store.revision,
             pairs: this.pairs.map(pair => ({ id: pair.id, remotePath: pair.config.remote_path, mountPoint: pair.config.mount_point })),
-            pollInterval: this.store.current.poll_interval, ...preferences(this.store.current),
+            pollInterval: this.store.current.poll_interval, ...preferences(this.store.current, this.store.platform),
             cliAvailable: !!this.cliPath, cliPath: this.cliPath, accountOwner: this.account?.owner || '' };
     }
 
@@ -243,10 +436,10 @@ export class SyncSupervisor {
         return this.enqueue(async () => {
             await this.discover();
             if (settings?.revision !== this.store.revision) throw new SyncError('staleSettings');
-            const candidate = this.store.candidate(settings);
-            const removed = this.pairs.some(pair => !candidate.pairs.some(item => normalizeRemote(item.remote_path) === normalizeRemote(pair.config.remote_path)
+            const candidate = this.store.candidate(settings, this.account?.owner || '');
+            const removed = this.pairs.filter(pair => !candidate.pairs.some(item => normalizeRemote(item.remote_path) === normalizeRemote(pair.config.remote_path)
                 && normalizeLocal(item.mount_point, this.platform) === normalizeLocal(pair.config.mount_point, this.platform)));
-            const rollback = await this.applyPreferences(preferences(candidate), preferences(this.store.current));
+            const rollback = await this.applyPreferences(preferences(candidate, this.store.platform), preferences(this.store.current, this.store.platform));
             try {
                 await this.store.save(candidate, settings.revision);
             } catch (error) {
@@ -256,7 +449,10 @@ export class SyncSupervisor {
                 throw error;
             }
             this.reconcile();
-            if (removed) this.notice = { code: 'pairRemoved', message: 'Removed mappings no longer appear here. Their running daemons remain active until Stop All.' };
+            if (removed.length) {
+                const failures = await this.stopRemoved(removed);
+                this.notice = failures.length ? { code: 'removeStopFailed', message: 'The folder pair was removed, but its sync could not be stopped. Use Stop all to stop it.', failures } : null;
+            }
             this.schedule();
             this.publish();
             return this.settings();
@@ -299,29 +495,7 @@ export class SyncSupervisor {
             if (!this.runner) throw new SyncError('noCli');
             this.requireAccount();
             if (!await this.unlocked(true)) throw new SyncError('locked');
-            this.notice = null;
-            const failures = [];
-            for (const item of pair ? [pair] : this.pairs) {
-                item.state = 'starting';
-                item.error = null;
-                this.publish();
-                try {
-                    await this.runner.start(item.config);
-                } catch (error) {
-                    item.state = 'failed';
-                    item.error = publicError(error);
-                    failures.push({ pairId: item.id, error: item.error });
-                }
-            }
-            await this.refresh();
-            for (const item of pair ? [pair] : this.pairs) {
-                if (item.state !== 'running' && !failures.some(failure => failure.pairId === item.id)) {
-                    item.error = publicError(new SyncError('unavailable'));
-                    failures.push({ pairId: item.id, error: item.error });
-                }
-            }
-            if (failures.length) this.notice = { code: 'startFailed', message: 'Some sync folders could not start.', failures };
-            this.publish();
+            const failures = await this.launch(pair ? [pair] : [...this.pairs]);
             return { ok: failures.length === 0, failures, status: this.snapshot() };
         });
     }
@@ -340,25 +514,63 @@ export class SyncSupervisor {
             }
             this.probe = { value: true, at: Date.now() };
             await this.refresh();
+            await this.resume();
             return { ok: true };
         });
     }
 
-    async stopEntry(entry) {
+    pingOutcome(entry) {
+        let timer;
+        const timeout = new Promise(resolve => {
+            timer = setTimeout(() => resolve({ status: 'alive' }), this.stopPingTimeoutMs);
+        });
+        const ping = this.request(entry, 'ping').then(() => ({ status: 'alive' }), error => ({
+            status: error?.code === 'unavailable' ? 'gone' : 'failed', error,
+        }));
+        return Promise.race([ping, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    async stopEntry(entry, deadline) {
         await this.request(entry, 'shutdown');
         for (let attempt = 0; attempt < this.stopAttempts; attempt++) {
-            await this.wait(250);
-            try {
-                await this.request(entry, 'ping');
-            } catch (error) {
-                if (error.code === 'unavailable') return;
-                throw error;
-            }
+            if (Date.now() >= deadline) break;
+            await this.wait(this.stopAttemptMs);
+            const outcome = await this.pingOutcome(entry);
+            if (outcome.status === 'gone') return;
+            if (outcome.status === 'failed') throw outcome.error;
         }
         throw new SyncError('daemonFailed');
     }
 
-    stop(args = {}) {
+    async stopRemoved(removed) {
+        const failures = [];
+        let entries = [];
+        try {
+            if (this.account) entries = await this.registryReader(this.store.directory);
+        } catch (error) {
+            failures.push({ pairId: null, error: publicError(error) });
+        }
+        const deadline = Date.now() + this.stopBudgetMs;
+        for (const pair of removed) {
+            const entry = findPairEntry(entries, pair.config, this.account, this.platform);
+            if (!entry) continue;
+            try {
+                await this.stopEntry(entry, deadline);
+            } catch (error) {
+                failures.push({ pairId: null, error: publicError(error) });
+            }
+        }
+        return failures;
+    }
+
+    stopAllTargets(entries) {
+        if (!this.account) return entries;
+        return entries.filter(entry => (!entry.owner || entry.owner === this.account.owner)
+            && (!entry.endpoint || canonicalEndpoint(entry.endpoint) === DESKTOP_ENDPOINT));
+    }
+
+    stop(args = {}, { all = false, keep = false } = {}) {
+        if (keep) this.updating = true;
         return this.enqueue(async () => {
             await this.discover();
             const pair = this.pair(args, true);
@@ -368,17 +580,21 @@ export class SyncSupervisor {
             if (pair && !found && entries.some(entry => normalizeRemote(entry.remote_path) === normalizeRemote(pair.config.remote_path))) {
                 throw new SyncError('identityMismatch');
             }
-            const targets = pair ? found ? [found] : [] : entries;
+            const targets = pair ? found ? [found] : [] : all ? entries : this.stopAllTargets(entries);
             const failures = [];
+            const deadline = Date.now() + this.stopBudgetMs;
             for (const entry of targets) {
                 try {
-                    await this.stopEntry(entry);
+                    await this.stopEntry(entry, deadline);
                 } catch (error) {
                     const configured = this.pairs.find(item => findPairEntry([entry], item.config, this.account, this.platform));
                     failures.push({ pairId: configured?.id || null, error: publicError(error) });
                 }
             }
-            this.notice = failures.length ? { code: 'stopFailed', message: 'Some sync daemons could not stop.', failures } : null;
+            const saved = keep || (pair || this.account ? await this.remember((pair ? [pair] : this.pairs).map(item => [item, { run: false }]))
+                : await this.stopEverywhere());
+            this.notice = failures.length ? { code: 'stopFailed', message: 'Some sync daemons could not stop.', failures }
+                : saved ? null : publicError(new SyncError('saveFailed'));
             await this.refresh();
             return { ok: failures.length === 0, stoppedCount: targets.length - failures.length, failures, status: this.snapshot() };
         });
@@ -448,6 +664,7 @@ export class SyncSupervisor {
     retry(args) { return this.mutateDaemon('retry', args); }
     flush(args) { return this.mutateDaemon('flush', args); }
     release(args) { return this.mutateDaemon('release', args); }
+    confirm(args) { return this.mutateDaemon('confirm', args); }
 
     loginCli({ openVerification, signal, replace = false } = {}) {
         if (this.loginPromise) return this.loginPromise;
@@ -469,6 +686,7 @@ export class SyncSupervisor {
             return this.enqueue(async () => {
                 await this.refresh();
                 this.requireAccount();
+                await this.resume();
                 return { ok: true, status: this.snapshot() };
             });
         })().finally(() => {

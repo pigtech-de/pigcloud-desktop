@@ -40,7 +40,6 @@ func TestClassifyUploadSeparatesShedQuotaAndTransient(t *testing.T) {
 		{"cli storage limit answered 409", coded(api.KindPermanent, 409, "storage_limit", "quota", 0), ErrorClassQuota, "storage_limit", 0},
 		{"daily allowance spent", coded(api.KindRateLimited, 429, "daily_limit", "daily_limit", 0), ErrorClassDailyLimit, "daily_limit", 0},
 		{"admission shed with retry-after", coded(api.KindRateLimited, 429, "too_many_concurrent", "shed", 7*time.Second), ErrorClassShed, "too_many_concurrent", 7 * time.Second},
-		{"scanner shed at 503", coded(api.KindTransient, 503, "scanner_busy", "shed", 2*time.Second), ErrorClassShed, "scanner_busy", 2 * time.Second},
 		{"finalize still committing at 200", coded(api.KindTransient, 200, "finalize_in_progress", "shed", 0), ErrorClassShed, "finalize_in_progress", 0},
 		{"bare 503", coded(api.KindTransient, 503, "", "", 30*time.Second), ErrorClassShed, "", 30 * time.Second},
 		{"bare 429", coded(api.KindRateLimited, 429, "", "", 0), ErrorClassShed, "", 0},
@@ -77,11 +76,12 @@ func TestClassifyUploadSeparatesShedQuotaAndTransient(t *testing.T) {
 }
 
 type fakeServer struct {
-	mu       sync.Mutex
-	commands []api.CLIRequest
-	ul       func(w http.ResponseWriter)
-	mk       func(w http.ResponseWriter)
-	missing  bool
+	mu           sync.Mutex
+	commands     []api.CLIRequest
+	ul           func(w http.ResponseWriter)
+	mk           func(w http.ResponseWriter)
+	missing      bool
+	attestations int
 }
 
 func answersIn(w http.ResponseWriter, r *http.Request) bool {
@@ -115,7 +115,10 @@ func startFakeServer(t *testing.T, f *fakeServer) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Query().Get("action") {
 		case "tee-attestation":
-			fmt.Fprint(w, `{"success":true,"enabled":false,"available":false}`)
+			f.mu.Lock()
+			f.attestations++
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
 			return
 		case "cli":
 		default:
@@ -415,24 +418,109 @@ func stagedFiles(t *testing.T, s *Session) []string {
 	return staged
 }
 
-func TestAStaleScannerSealIsDroppedInsteadOfResumed(t *testing.T) {
+func lastUploadOptions(t *testing.T, f *fakeServer) map[string]string {
+	t.Helper()
+	var opts map[string]string
+	for _, req := range f.recorded() {
+		if req.Command == "ul" {
+			opts = req.Options
+		}
+	}
+	if opts == nil {
+		t.Fatal("the server never received an upload")
+	}
+	return opts
+}
+
+func TestAPhoneUploadDoesNotDependOnTheScanner(t *testing.T) {
 	s, dir := newTestSession(t)
 	if err := s.Unlock(newKeyBlob(t, "correct horse battery staple")); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	startFakeServer(t, &fakeServer{ul: func(w http.ResponseWriter) {
-		fmt.Fprint(w, `{"success":false,"message":"Scanner key changed","errorCode":"scanner_key_stale","errorClass":"shed"}`)
-	}})
+	f := &fakeServer{ul: func(w http.ResponseWriter) {
+		fmt.Fprint(w, `{"success":true,"node_id":"0a1b2c3d4e5f60718293a4b5c6d7e8f9"}`)
+	}}
+	startFakeServer(t, f)
 
 	result := uploadOnce(t, s, dir)
-	if result.OK || result.ErrorClass != ErrorClassShed || result.ErrorCode != api.UploadCodeScannerKeyStale {
-		t.Fatalf("result = %+v, want a scanner_key_stale shed", result)
+	if !result.OK {
+		t.Fatalf("an upload against a server with no scanner failed: %+v", result)
 	}
-	if result.Cursor != "" {
-		t.Error("a seal to the old scanner key came back as a cursor; the host resumes it into the same refusal forever")
+	f.mu.Lock()
+	asked := f.attestations
+	f.mu.Unlock()
+	if asked != 0 {
+		t.Errorf("the upload asked for the scanner attestation %d times", asked)
+	}
+	opts := lastUploadOptions(t, f)
+	if _, sealed := opts["tee_sealed_key"]; sealed {
+		t.Error("the upload still carried a seal to the scanner")
+	}
+	if opts["sealed_key"] == "" || opts["signature_ed25519"] == "" {
+		t.Errorf("the upload lost its owner seal or signature: %v", opts)
+	}
+}
+
+func TestACursorPreparedByTheOldClientFinishesWithoutTheScannerSeal(t *testing.T) {
+	s, dir := newTestSession(t)
+	if err := s.Unlock(newKeyBlob(t, "correct horse battery staple")); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	var mu sync.Mutex
+	accept := false
+	f := &fakeServer{ul: func(w http.ResponseWriter) {
+		mu.Lock()
+		ok := accept
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		fmt.Fprint(w, `{"success":true,"node_id":"0a1b2c3d4e5f60718293a4b5c6d7e8f9"}`)
+	}}
+	startFakeServer(t, f)
+
+	first := uploadOnce(t, s, dir)
+	if first.OK || first.Cursor == "" {
+		t.Fatalf("fixture expected a failed upload with a cursor: %+v", first)
+	}
+	var cursor uploadCursor
+	if err := json.Unmarshal([]byte(first.Cursor), &cursor); err != nil {
+		t.Fatalf("parse cursor: %v", err)
+	}
+	cursor.Options["tee_sealed_key"] = b64([]byte("sealed to the retired scanner"))
+	old, err := json.Marshal(cursor)
+	if err != nil {
+		t.Fatalf("marshal cursor: %v", err)
+	}
+
+	mu.Lock()
+	accept = true
+	mu.Unlock()
+	req, err := json.Marshal(uploadRequest{LocalPath: filepath.Join(dir, "IMG_0001.heic"), RemoteDir: "/Camera roll/Pixel", FileName: "IMG_0001.heic", Cursor: string(old)})
+	if err != nil {
+		t.Fatalf("marshal resume: %v", err)
+	}
+	out, err := s.Upload(string(req), nil)
+	if err != nil {
+		t.Fatalf("resumed Upload: %v", err)
+	}
+	var resumed uploadResult
+	if err := json.Unmarshal([]byte(out), &resumed); err != nil {
+		t.Fatalf("parse %q: %v", out, err)
+	}
+	if !resumed.OK {
+		t.Fatalf("an old cursor did not finish: %+v", resumed)
+	}
+	opts := lastUploadOptions(t, f)
+	if _, sealed := opts["tee_sealed_key"]; sealed {
+		t.Error("the resume sent the old cursor's scanner seal")
+	}
+	if opts["upload_idempotency_key"] != cursor.Options["upload_idempotency_key"] || opts["sealed_key"] != cursor.Options["sealed_key"] {
+		t.Error("the resume did not reuse the old cursor's sealed upload")
 	}
 	if staged := stagedFiles(t, s); len(staged) != 0 {
-		t.Errorf("the stale ciphertext stayed staged: %v", staged)
+		t.Errorf("the finished upload left ciphertext staged: %v", staged)
 	}
 }
 

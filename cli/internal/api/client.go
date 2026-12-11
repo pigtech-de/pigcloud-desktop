@@ -167,6 +167,18 @@ type Client struct {
 
 	waitOutScanBudget bool
 	parkScanBudget    bool
+	onAccepted        func()
+}
+
+func (c *Client) OnAccepted(f func()) *Client {
+	c.onAccepted = f
+	return c
+}
+
+func (c *Client) accepted(status int) {
+	if status >= 200 && status < 300 && c.onAccepted != nil {
+		c.onAccepted()
+	}
 }
 
 func (c *Client) WaitOutScanBudget() *Client {
@@ -752,15 +764,20 @@ type ChatListPayload struct {
 }
 
 type ChatConversation struct {
-	Username           string `json:"username"`
-	Unread             int    `json:"unread"`
-	LastDirection      string `json:"lastDirection"`
-	LastAt             string `json:"lastAt"`
-	LastMessageID      int    `json:"lastMessageId"`
-	EncryptedBody      string `json:"encryptedBody"`
-	BodyNonce          string `json:"bodyNonce"`
-	SenderSealedKey    string `json:"senderSealedKey"`
-	RecipientSealedKey string `json:"recipientSealedKey"`
+	Type               string  `json:"type"`
+	ConversationID     int     `json:"conversationId"`
+	Username           *string `json:"username"`
+	Label              string  `json:"label"`
+	MemberCount        int     `json:"memberCount"`
+	SealedMeta         *string `json:"sealedMeta"`
+	Unread             int     `json:"unread"`
+	LastDirection      string  `json:"lastDirection"`
+	LastAt             string  `json:"lastAt"`
+	LastMessageID      int     `json:"lastMessageId"`
+	EncryptedBody      string  `json:"encryptedBody"`
+	BodyNonce          string  `json:"bodyNonce"`
+	SenderSealedKey    string  `json:"senderSealedKey"`
+	RecipientSealedKey string  `json:"recipientSealedKey"`
 }
 
 type ChatHistoryPayload struct {
@@ -775,6 +792,7 @@ type ChatMessage struct {
 	RecipientID        int     `json:"recipientId"`
 	EncryptedBody      string  `json:"encryptedBody"`
 	BodyNonce          string  `json:"bodyNonce"`
+	SealedKey          string  `json:"sealedKey"`
 	SenderSealedKey    string  `json:"senderSealedKey"`
 	RecipientSealedKey string  `json:"recipientSealedKey"`
 	ReadAt             *string `json:"readAt"`
@@ -808,8 +826,13 @@ type ChatUnreadPayload struct {
 }
 
 type ChatUnreadEntry struct {
-	Username string `json:"username"`
-	Count    int    `json:"count"`
+	Type           string  `json:"type"`
+	ConversationID int     `json:"conversationId"`
+	Username       *string `json:"username"`
+	Label          string  `json:"label"`
+	MemberCount    int     `json:"memberCount"`
+	SealedMeta     *string `json:"sealedMeta"`
+	Count          int     `json:"count"`
 }
 
 type CLIRequest struct {
@@ -821,7 +844,7 @@ func dropAPIKeyOnHostChange(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+	if len(via) > 0 && (req.URL.Host != via[0].URL.Host || req.URL.Scheme != "https") {
 		req.Header.Del(HeaderAPIKey)
 	}
 	return nil
@@ -844,13 +867,17 @@ func NewClient() *Client {
 }
 
 func NewClientWithKey(apiKey string) *Client {
+	return NewClientWithKeyAt(config.GetEndpoint(), apiKey)
+}
+
+func NewClientWithKeyAt(endpoint, apiKey string) *Client {
 	return &Client{
 		httpClient: &http.Client{
 			Transport:     wrapTransport(validationTransport),
 			CheckRedirect: dropAPIKeyOnHostChange,
 		},
 		timeout:  KeyValidationTimeout,
-		endpoint: config.GetEndpoint(),
+		endpoint: endpoint,
 		apiKey:   apiKey,
 	}
 }
@@ -935,17 +962,25 @@ func (c *Client) Execute(ctx context.Context, command string, options map[string
 			return nil, resp.StatusCode, fmt.Errorf("failed to read response: %w", err)
 		}
 
+		unauthorized := resp.StatusCode == http.StatusUnauthorized
 		if len(respBody) == 0 {
+			if unauthorized {
+				return nil, resp.StatusCode, statusError(resp, rejectionError(resp.StatusCode, nil))
+			}
 			return nil, resp.StatusCode, fmt.Errorf("empty response from server (status %d)", resp.StatusCode)
 		}
 
 		var apiResp Response
 		if err := json.Unmarshal(respBody, &apiResp); err != nil {
+			if unauthorized {
+				return nil, resp.StatusCode, statusError(resp, rejectionError(resp.StatusCode, respBody))
+			}
 			return nil, resp.StatusCode, fmt.Errorf("failed to parse response (status %d): %w", resp.StatusCode, err)
 		}
 
 		apiResp.StatusCode = resp.StatusCode
 		apiResp.Raw = respBody
+		c.accepted(resp.StatusCode)
 		return &apiResp, resp.StatusCode, nil
 	})
 }
@@ -1086,6 +1121,7 @@ func (c *Client) uploadWholeBody(ctx context.Context, localPath string, progress
 
 		apiResp.StatusCode = resp.StatusCode
 		apiResp.Raw = respBody
+		c.accepted(resp.StatusCode)
 		return &apiResp, resp.StatusCode, nil
 	})
 	if err != nil || resp == nil || !stubbed || !resp.Success || len(resp.Raw) == 0 {
@@ -1655,11 +1691,4 @@ func attestationFailureDetail(body []byte) string {
 		return ""
 	}
 	return " (" + code + ")"
-}
-
-const StaleTeeSealCode = "scanner_unavailable"
-
-func MayBeStaleTeeSeal(err error) bool {
-	var apiErr *APIError
-	return errors.As(err, &apiErr) && (apiErr.Code == StaleTeeSealCode || apiErr.Code == UploadCodeScannerKeyStale)
 }

@@ -29,7 +29,7 @@ export async function readAccount(directory, io = fs) {
     }
 }
 
-export async function listRegistry(directory, io = fs) {
+export async function listRegistry(directory, io = fs, onUnreadable = null) {
     let names;
     try {
         names = (await io.readdir(path.join(directory, 'mounts.d'))).filter(name => name.endsWith('.json')).sort();
@@ -37,19 +37,20 @@ export async function listRegistry(directory, io = fs) {
         if (error.code !== 'ENOENT') throw error;
         names = [];
     }
+    for (let extra = 1000; extra < names.length; extra++) onUnreadable?.();
     const files = [...names.slice(0, 1000).map(name => path.join(directory, 'mounts.d', name)), path.join(directory, 'mount.json')];
     const entries = [];
     const seen = new Set();
     for (const file of files) {
         try {
-            if ((await io.stat(file)).size > 65536) continue;
+            if ((await io.stat(file)).size > 65536) throw new Error('entry too large');
             const entry = decodeWire('MountInfo', JSON.parse(await io.readFile(file, 'utf8')));
-            if (entry.port < 1 || entry.port > 65535 || !entry.token || entry.pid < 1) continue;
+            if (entry.port < 1 || entry.port > 65535 || !entry.token || entry.pid < 1) throw new Error('entry invalid');
             const identity = `${entry.port}:${entry.token}`;
             if (!seen.has(identity)) entries.push(entry);
             seen.add(identity);
-        } catch {
-            continue;
+        } catch (error) {
+            if (error?.code !== 'ENOENT') onUnreadable?.();
         }
     }
     return entries;

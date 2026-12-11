@@ -83,12 +83,26 @@ func checkListenAddrs(t *testing.T, path string) int {
 			return true
 		}
 		pkg, ok := sel.X.(*ast.Ident)
-		if !ok || pkg.Name != "net" || sel.Sel.Name != "Listen" {
+		if !ok || pkg.Name != "net" {
+			return true
+		}
+		where := fset.Position(call.Pos())
+		switch sel.Sel.Name {
+		case "Listen":
+		case "ListenTCP":
+			found++
+			if len(call.Args) != 2 || !isLoopbackTCPAddr(call.Args[1]) {
+				t.Errorf("%s: net.ListenTCP address is not &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), ...}, so the loopback bind is no longer statically provable", where)
+			}
+			return true
+		case "ListenUDP", "ListenPacket", "ListenIP", "ListenMulticastUDP":
+			t.Errorf("%s: net.%s has no loopback proof in this guard; use net.Listen with a loopback literal or extend the guard", where, sel.Sel.Name)
+			return true
+		default:
 			return true
 		}
 		found++
 
-		where := fset.Position(call.Pos())
 		if len(call.Args) != 2 {
 			t.Errorf("%s: net.Listen takes %d arguments; cannot check the bind address", where, len(call.Args))
 			return true
@@ -112,5 +126,51 @@ func checkListenAddrs(t *testing.T, path string) int {
 		}
 		return true
 	})
+	ast.Inspect(file, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if pkg, _ := sel.X.(*ast.Ident); pkg != nil && pkg.Name == "net" && sel.Sel.Name == "ListenConfig" {
+			t.Errorf("%s: net.ListenConfig has no loopback proof in this guard; use net.Listen with a loopback literal or extend the guard", fset.Position(sel.Pos()))
+		}
+		return true
+	})
 	return found
+}
+
+func isLoopbackTCPAddr(expr ast.Expr) bool {
+	ref, ok := expr.(*ast.UnaryExpr)
+	if !ok || ref.Op != token.AND {
+		return false
+	}
+	lit, ok := ref.X.(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			return false
+		}
+		if key, _ := kv.Key.(*ast.Ident); key == nil || key.Name != "IP" {
+			continue
+		}
+		call, ok := kv.Value.(*ast.CallExpr)
+		if !ok || len(call.Args) != 4 {
+			return false
+		}
+		fn, _ := call.Fun.(*ast.SelectorExpr)
+		if fn == nil || fn.Sel.Name != "IPv4" {
+			return false
+		}
+		for i, want := range []string{"127", "0", "0", "1"} {
+			octet, _ := call.Args[i].(*ast.BasicLit)
+			if octet == nil || octet.Value != want {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

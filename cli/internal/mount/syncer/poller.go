@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +38,58 @@ type Poller struct {
 
 	cycleTree *tree.Tree
 
-	unusable map[int64]int
+	unusable   map[int64]int
+	skipped    int
+	incomplete bool
+	checks     SyncChecks
+
+	offlineReason string
+	lastSynced    time.Time
+	storedSynced  time.Time
+	awaiting      map[string]int64
+	awaitingBytes int64
+}
+
+type SyncChecks struct {
+	RootLost  func() string
+	LocalBusy func() bool
+	Awaiting  func() (map[string]int64, error)
+}
+
+func (p *Poller) SetSyncChecks(c SyncChecks) {
+	p.checks = c
+}
+
+const (
+	OfflineUnreachable   = "unreachable"
+	OfflineAuthRefused   = "auth_refused"
+	OfflineFolderMissing = "folder_missing"
+	OfflineError         = "error"
+)
+
+type pollError struct {
+	reason string
+	err    error
+}
+
+func (e *pollError) Error() string { return e.err.Error() }
+func (e *pollError) Unwrap() error { return e.err }
+
+func pollFailure(err error, status int, root bool, wrapped error) error {
+	var reqErr *api.RequestError
+	if errors.As(err, &reqErr) {
+		status = reqErr.StatusCode
+	}
+	reason := OfflineError
+	switch {
+	case status == http.StatusUnauthorized:
+		reason = OfflineAuthRefused
+	case root && (status == http.StatusNotFound || status == http.StatusForbidden):
+		reason = OfflineFolderMissing
+	case status == 0 || status == http.StatusTooManyRequests || status >= 500:
+		reason = OfflineUnreachable
+	}
+	return &pollError{reason: reason, err: wrapped}
 }
 
 func (p *Poller) SetLocalDelete(fn func(remotePath string)) {
@@ -43,12 +97,19 @@ func (p *Poller) SetLocalDelete(fn func(remotePath string)) {
 }
 
 func NewPoller(v *vfs.VFS, client *api.Client, cacheDB *cache.DB, interval time.Duration) *Poller {
+	stored := storedLastSynced(cacheDB)
+	shown := stored
+	if shown.After(time.Now()) {
+		shown = time.Time{}
+	}
 	return &Poller{
-		vfs:      v,
-		client:   client,
-		cacheDB:  cacheDB,
-		interval: interval,
-		online:   true,
+		vfs:          v,
+		client:       client,
+		cacheDB:      cacheDB,
+		interval:     interval,
+		online:       true,
+		lastSynced:   shown,
+		storedSynced: stored,
 	}
 }
 
@@ -82,6 +143,39 @@ func (p *Poller) LastPoll() time.Time {
 	return p.lastPoll
 }
 
+func (p *Poller) OfflineReason() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.offlineReason
+}
+
+func (p *Poller) LastSynced() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastSynced
+}
+
+func (p *Poller) Skipped() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.skipped
+}
+
+func (p *Poller) PendingDownloads() (int, int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.awaiting), p.awaitingBytes
+}
+
+func (p *Poller) NoteDownloaded(remotePath string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if size, ok := p.awaiting[remotePath]; ok {
+		delete(p.awaiting, remotePath)
+		p.awaitingBytes -= size
+	}
+}
+
 func (p *Poller) loop(ctx context.Context) {
 	defer mlog.RecoverPanic("poller")
 
@@ -101,9 +195,31 @@ func (p *Poller) loop(ctx context.Context) {
 }
 
 func (p *Poller) poll(ctx context.Context) {
+	p.incomplete = false
 	p.cycleTree = p.loadCycleTree(ctx)
 	err := p.pollRecursive(ctx, p.vfs.Root)
 	p.cycleTree = nil
+
+	reason := ""
+	if err != nil {
+		reason = OfflineUnreachable
+		var failure *pollError
+		if errors.As(err, &failure) {
+			reason = failure.reason
+		}
+	}
+	counted, settled := false, false
+	var awaiting map[string]int64
+	var awaitingBytes int64
+	if err == nil && p.localDelete != nil && p.checks.Awaiting != nil {
+		var countErr error
+		awaiting, countErr = p.checks.Awaiting()
+		counted = true
+		for _, size := range awaiting {
+			awaitingBytes += size
+		}
+		settled = countErr == nil && len(awaiting) == 0 && p.syncSettled()
+	}
 
 	p.mu.Lock()
 	if err != nil {
@@ -112,9 +228,51 @@ func (p *Poller) poll(ctx context.Context) {
 		p.online = true
 		p.lastPoll = time.Now()
 	}
+	p.offlineReason = reason
+	if counted {
+		p.awaiting, p.awaitingBytes = awaiting, awaitingBytes
+	}
+	drift := p.lastPoll.Sub(p.storedSynced)
+	persist := settled && (p.storedSynced.IsZero() || drift > lastSyncedPersistStep || drift < -lastSyncedPersistStep)
+	if settled {
+		p.lastSynced = p.lastPoll
+	}
+	if persist {
+		p.storedSynced = p.lastSynced
+	}
+	synced := p.lastSynced
 	p.mu.Unlock()
 
 	p.vfs.Online = p.online
+	if persist {
+		p.cacheDB.SetMeta(lastSyncedMeta, strconv.FormatInt(synced.Unix(), 10))
+	}
+}
+
+const (
+	lastSyncedMeta        = "last_synced_at"
+	lastSyncedPersistStep = time.Minute
+)
+
+func storedLastSynced(db *cache.DB) time.Time {
+	if db == nil {
+		return time.Time{}
+	}
+	if unix, err := strconv.ParseInt(db.GetMeta(lastSyncedMeta), 10, 64); err == nil && unix > 0 {
+		return time.Unix(unix, 0)
+	}
+	return time.Time{}
+}
+
+func (p *Poller) syncSettled() bool {
+	if p.incomplete || p.checks.RootLost == nil || p.checks.LocalBusy == nil {
+		return false
+	}
+	if p.checks.RootLost() != "" || p.checks.LocalBusy() || p.cacheDB.MassDeleteHeld() != 0 {
+		return false
+	}
+	settled, err := p.cacheDB.Settled()
+	return err == nil && settled
 }
 
 func (p *Poller) loadCycleTree(ctx context.Context) *tree.Tree {
@@ -173,17 +331,18 @@ func (p *Poller) pollRecursive(ctx context.Context, parent *vfs.Node) error {
 	addPathTokens(options, parent.RemotePath, p.vfs.NameKey)
 	p.addScope(options, parent.RemotePath)
 
+	root := parent == p.vfs.Root
 	resp, err := p.client.Execute(ctx, "ls", options)
 	if err != nil {
-		return fmt.Errorf("poll %s: %w", source, err)
+		return pollFailure(err, 0, root, fmt.Errorf("poll %s: %w", source, err))
 	}
 	if !resp.Success {
-		return fmt.Errorf("poll %s: %s", source, resp.Message)
+		return pollFailure(nil, resp.StatusCode, root, fmt.Errorf("poll %s: %s", source, resp.Message))
 	}
 
 	var payload api.ListPayload
 	if err := json.Unmarshal(resp.Raw, &payload); err != nil {
-		return fmt.Errorf("parse poll response: %w", err)
+		return &pollError{reason: OfflineError, err: fmt.Errorf("parse poll response: %w", err)}
 	}
 
 	remoteEntries := make(map[string]*api.ListEntry)
@@ -314,6 +473,7 @@ func (p *Poller) pollRecursive(ctx context.Context, parent *vfs.Node) error {
 
 			if isDir {
 				if _, err := p.vfs.Readdir(node); err != nil {
+					p.incomplete = true
 					mlog.Warnf("poller: load new folder inode %d failed (%s)", node.ID, mlog.Cause(err))
 				}
 			}
@@ -321,6 +481,7 @@ func (p *Poller) pollRecursive(ctx context.Context, parent *vfs.Node) error {
 	}
 
 	if decryptFailed {
+		p.incomplete = true
 		mlog.Warnf("poller: folder inode %d has undecryptable entries; skipping prune this cycle", parent.ID)
 	} else {
 		for name, child := range children {
@@ -347,6 +508,7 @@ func (p *Poller) pollRecursive(ctx context.Context, parent *vfs.Node) error {
 			cache.ReleaseBlob(p.cacheDB, p.vfs.Store, child.ContentHash, child.ID)
 			hashes, err := p.cacheDB.PruneInodeTree(child.RemotePath)
 			if err != nil {
+				p.incomplete = true
 				mlog.Warnf("poller: prune rows under inode %d: %s", child.ID, mlog.Cause(err))
 			}
 			for _, h := range hashes {
@@ -388,6 +550,7 @@ func (p *Poller) reportUnusable(folderID int64, count int) {
 		p.unusable = map[int64]int{}
 	}
 	changed := p.unusable[folderID] != count
+	p.skipped += count - p.unusable[folderID]
 	p.unusable[folderID] = count
 	p.mu.Unlock()
 	if changed && count > 0 {

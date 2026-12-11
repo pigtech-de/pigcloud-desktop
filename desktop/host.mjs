@@ -1,22 +1,27 @@
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {CLOUD_URL, SYNC_SETTINGS_URL, OFFLINE_URL, RELEASE_URL, ACCOUNT_URL, CHANGE_CHANNEL, isTrustedUrl, cloudNavigation, externalUrl, bundlePath, allowsPermission, deviceVerificationUrl} from './host-policy.mjs';
-import {registerSyncIpc} from './host-ipc.mjs';
+import {CLOUD_ORIGIN, CLOUD_URL, SYNC_SETTINGS_URL, OFFLINE_URL, RELEASE_URL, ACCOUNT_URL, CHANGE_CHANNEL, isTrustedUrl, cloudNavigation, externalUrl, bundlePath, allowsPermission, deviceVerificationUrl} from './host-policy.mjs';
+import {registerSyncIpc, pageSnapshot} from './host-ipc.mjs';
 import {createStartup} from './host-startup.mjs';
 import {createDesktopLogin} from './host-auth.mjs';
-import {nativeStrings, trayMenu, traySummary, statusBitmap, trayImageName} from './host-tray.mjs';
+import {nativeStrings, trayMenu, traySummary, trayState, statusBitmap, trayImageName} from './host-tray.mjs';
 import {createDiagnostics} from './diagnostics.mjs';
 import {queueEngine} from './host-ready.mjs';
-import {createUpdates, syncBusy} from './host-updates.mjs';
+import {createUpdates, stopSyncForUpdate, syncBusy, STOP_DEADLINE} from './host-updates.mjs';
 import {configDirectory, readAppearance} from './core/config.mjs';
 import {attentionCount, badgeLabel, dockMenuTemplate, jumpAction, jumpListTemplate, overlayBitmap,
     paintFor, progressValue, windowIconName, anyRunning, shellMenuKey, systemUsesDark, OVERLAY_SIZE} from './host-appearance.mjs';
 
 const directory = fileURLToPath(new URL('.', import.meta.url));
+const RECONNECT_DELAYS = [5000, 10000, 20000, 30000];
+const RECONNECT_STABLE = 120000;
+const RECONNECT_MAX = 300000;
+const RECONNECT_QUIET = 60000;
+const REACHABILITY_URL = new URL('/robots.txt', CLOUD_ORIGIN).href;
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'";
 
-export async function createDesktopHost(electron, createEngine, {offline = false, hidden = false, directory: root = directory, updater = null, settingsDirectory = configDirectory()} = {}) {
+export async function createDesktopHost(electron, createEngine, {offline = false, hidden = false, directory: root = directory, updater = null, settingsDirectory = configDirectory(), platform = process.platform} = {}) {
     const {app, BrowserWindow, Tray, Menu, nativeImage, session, ipcMain, protocol, dialog, shell} = electron;
     const nativeTheme = electron.nativeTheme || {shouldUseDarkColors: false, on: () => {}, removeListener: () => {}};
     let onThemeChange = null;
@@ -42,6 +47,13 @@ export async function createDesktopHost(electron, createEngine, {offline = false
     let trayIcon;
     let lastStatus;
     let rendererFailures = 0;
+    let reconnecting = false;
+    let reconnectAttempts = 0;
+    let returnFailures = 0;
+    let reconnectTimer;
+    let stableTimer;
+    let lastInput = 0;
+    let engineFailed = false;
     const show = () => {
         if (!window || window.isDestroyed()) return;
         if (window.isMinimized()) window.restore();
@@ -73,16 +85,17 @@ export async function createDesktopHost(electron, createEngine, {offline = false
     partition.protocol.handle('pigcloud-app', serve);
     const startup = createStartup({app});
     await startup.initialize();
-    engine = queueEngine(createEngine({
+    const supervisor = createEngine({
         bundledCliPath: app.isPackaged
-            ? join(process.resourcesPath, process.platform === 'win32' ? 'pc.exe' : 'pc')
-            : join(root, 'resources', process.platform === 'win32' ? 'pc.exe' : 'pc'),
+            ? join(process.resourcesPath, platform === 'win32' ? 'pc.exe' : 'pc')
+            : join(root, 'resources', platform === 'win32' ? 'pc.exe' : 'pc'),
         applyPreferences: next => startup.applyPreferences(next),
-    }));
+    });
+    engine = queueEngine(supervisor);
     let appearance = await readAppearance({directory: settingsDirectory});
     let systemDarkSeen = Boolean(nativeTheme.shouldUseDarkColors);
     const systemDark = () => {
-        systemDarkSeen = systemUsesDark(nativeTheme, process.platform, systemDarkSeen);
+        systemDarkSeen = systemUsesDark(nativeTheme, platform, systemDarkSeen);
         return systemDarkSeen;
     };
     const setThemeSource = source => {
@@ -144,14 +157,54 @@ export async function createDesktopHost(electron, createEngine, {offline = false
     });
     const fallback = async () => {
         clearTimeout(deadline);
+        clearTimeout(stableTimer);
         remoteAttempt++;
         if (closing || window.isDestroyed() || window.webContents.getURL().startsWith('pigcloud-app:')) return;
         try {
             await window.loadURL(OFFLINE_URL);
+            reconnecting = true;
+            scheduleReconnect();
         } catch {
             if (!closing) dialog.showErrorBox(t('desktopNativeBootTitle'), t('desktopNativeBundleError'));
         }
     };
+    const reconnectAllowed = () => reconnecting && !closing && !window.isDestroyed() && window.isVisible()
+        && !window.isMinimized() && window.webContents.getURL().startsWith('pigcloud-app:');
+    const reachable = async () => {
+        if (electron.net?.isOnline?.() === false) return false;
+        try {
+            const response = await partition.fetch(REACHABILITY_URL, {method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(10000)});
+            return response.ok && new URL(response.url).origin === CLOUD_ORIGIN;
+        } catch {
+            return false;
+        }
+    };
+    const quietIn = () => {
+        if (cliLogin || removeIpc?.pickerOpen?.()) return RECONNECT_DELAYS[0];
+        return Math.max(0, lastInput + RECONNECT_QUIET - Date.now());
+    };
+    const reconnect = async () => {
+        if (!reconnectAllowed()) return;
+        if (quietIn() > 0) return scheduleReconnect(quietIn());
+        reconnectAttempts++;
+        if (!await reachable() || !reconnectAllowed()) return scheduleReconnect();
+        if (quietIn() > 0) return scheduleReconnect(quietIn());
+        returnFailures++;
+        if (!(await openCloud()).success) scheduleReconnect();
+    };
+    const nextDelay = () => returnFailures
+        ? Math.min(RECONNECT_DELAYS.at(-1) * 2 ** (returnFailures - 1), RECONNECT_MAX)
+        : RECONNECT_DELAYS[Math.min(reconnectAttempts, RECONNECT_DELAYS.length - 1)];
+    function scheduleReconnect(delay = nextDelay()) {
+        clearTimeout(reconnectTimer);
+        if (!reconnectAllowed()) return;
+        reconnectTimer = setTimeout(() => reconnect().catch(() => {}), delay);
+        reconnectTimer.unref?.();
+    }
+    window.webContents.on('input-event', (_event, input) => {
+        if (!['mouseMove', 'mouseEnter', 'mouseLeave'].includes(input?.type)
+            && window.webContents.getURL().startsWith('pigcloud-app:')) lastInput = Date.now();
+    });
     function openCloud() {
         return loadRemote(CLOUD_URL);
     }
@@ -173,25 +226,49 @@ export async function createDesktopHost(electron, createEngine, {offline = false
     window.webContents.on('did-fail-load', (_event, code, _description, url, mainFrame) => {
         if (mainFrame && code !== -3 && cloudNavigation(url)) fallback().catch(() => {});
     });
+    window.webContents.on('did-finish-load', () => {
+        if (!cloudNavigation(window.webContents.getURL())) return;
+        rendererFailures = 0;
+        reconnecting = false;
+        clearTimeout(reconnectTimer);
+        clearTimeout(stableTimer);
+        stableTimer = setTimeout(() => {reconnectAttempts = 0; returnFailures = 0;}, RECONNECT_STABLE);
+        stableTimer.unref?.();
+    });
+    window.on('show', () => scheduleReconnect());
+    window.on('restore', () => scheduleReconnect());
     window.webContents.on('did-navigate', (_event, url, code) => {
         if (code >= 500 && cloudNavigation(url)) fallback().catch(() => {});
     });
+    const offerRendererRestart = () => {
+        try {
+            dialog.showMessageBox(window, {
+                type: 'error', title: t('desktopNativeBootTitle'), message: t('desktopNativeRendererError'),
+                buttons: [t('desktopNativeRestart'), t('desktopNativeQuit')], defaultId: 0, cancelId: 1,
+            }).then(({response}) => {
+                if (response === 0) app.relaunch();
+                app.quit();
+            }).catch(() => app.quit());
+        } catch {
+            app.quit();
+        }
+    };
     window.webContents.on('render-process-gone', () => {
         if (closing) return;
         diagnostics.record('renderer_gone').catch(() => {});
         rendererFailures++;
         if (rendererFailures > 2) {
-            dialog.showErrorBox(t('desktopNativeBootTitle'), t('desktopNativeRendererError'));
+            offerRendererRestart();
             return;
         }
         window.loadURL(OFFLINE_URL).catch(() => {
             diagnostics.record('renderer_reload_failed').catch(() => {});
-            dialog.showErrorBox(t('desktopNativeBootTitle'), t('desktopNativeRendererError'));
+            offerRendererRestart();
         });
     });
     const broadcast = value => {
         if (!window.isDestroyed() && isTrustedUrl(window.webContents.mainFrame.url)) {
-            window.webContents.send(CHANGE_CHANNEL, value);
+            window.webContents.send(CHANGE_CHANNEL, pageSnapshot(value));
         }
     };
     login = createDesktopLogin({session: partition, openExternal: url => shell.openExternal(url), onComplete: openCloud,
@@ -221,7 +298,9 @@ export async function createDesktopHost(electron, createEngine, {offline = false
         updater, currentVersion: app.getVersion?.() || '0.0.0', packaged: app.isPackaged,
         busy: () => syncBusy(lastStatus),
         record: name => diagnostics.record(name),
-        stop: () => engine.stop({}),
+        stopDeadline: () => STOP_DEADLINE * Math.max(1, lastStatus?.pairs?.length || 0),
+        stop: () => stopSyncForUpdate({available: () => !engineFailed, stop: () => engine.stop({}, {all: true, keep: true}),
+            liveMounts: () => supervisor.liveMountCount?.() ?? 1}),
         shutdown: async () => {
             if (!shutdown) shutdown = dispose().catch(() => diagnostics.record('shutdown_failed'));
             await shutdown;
@@ -234,7 +313,7 @@ export async function createDesktopHost(electron, createEngine, {offline = false
     removeIpc = registerSyncIpc({ipcMain, contents: () => window.webContents, engine, dialog, updates,
         window: () => window, reportAppearance: value => applyAppearance(value),
         currentAppearance: () => appearance, capabilities: () => ({
-            host: 'electron', pairs: true, tray: Boolean(tray), autostart: app.isPackaged,
+            host: 'electron', pairs: true, tray: Boolean(tray) || platform === 'linux', autostart: app.isPackaged,
             folderPicker: true, cameraRoll: false, wifiOnly: false, flush: true,
             cliPicker: true, login: true, loginCli: true, updates: true, appearance: true,
         }), openCloud, openUpdates: () => shell.openExternal(RELEASE_URL),
@@ -273,15 +352,15 @@ export async function createDesktopHost(electron, createEngine, {offline = false
     };
     runJump = action => {
         if (action === 'sync') return trayActions.settings();
-        if (action === 'toggle') return anyRunning(lastStatus) ? trayActions.stop() : trayActions.start();
+        if (action === 'toggle' && !engineFailed) return anyRunning(lastStatus) ? trayActions.stop() : trayActions.start();
         if (action === 'cloud') return nativeAction(async () => {await openCloud(); show();});
         return show();
     };
-    const isTemplate = process.platform === 'darwin';
+    const isTemplate = platform === 'darwin';
     let trayIconVersion = 0;
     const loadTrayIcon = () => {
         trayIconVersion++;
-        const name = trayImageName(process.platform, systemDark());
+        const name = trayImageName(platform, systemDark());
         const image = nativeImage.createFromPath(join(root, 'bundle', name));
         if (image.isEmpty()) throw new Error('tray_unavailable');
         if (isTemplate) image.setTemplateImage(true);
@@ -332,8 +411,9 @@ export async function createDesktopHost(electron, createEngine, {offline = false
             const menuKey = JSON.stringify([(state.pairs || []).map(pair => pair.id), template.map(({label, enabled, submenu}) => [label, enabled, submenu?.map(item => [item.label, item.enabled])])]);
             if (summary !== trayShown.summary) tray.setToolTip(summary);
             if (menuKey !== trayShown.menuKey) tray.setContextMenu(Menu.buildFromTemplate(template));
-            if (trayIconVersion !== trayShown.icon || state.state !== trayShown.state) tray.setImage(badgedTrayIcon(state.state));
-            trayShown = {summary, menuKey, icon: trayIconVersion, state: state.state};
+            const badge = trayState(state);
+            if (trayIconVersion !== trayShown.icon || badge !== trayShown.state) tray.setImage(badgedTrayIcon(badge));
+            trayShown = {summary, menuKey, icon: trayIconVersion, state: badge};
         } catch {
             tray?.destroy();
             tray = null;
@@ -382,9 +462,13 @@ export async function createDesktopHost(electron, createEngine, {offline = false
         tray?.destroy();
         tray = null;
     }
-    const canHide = () => Boolean(tray) && process.platform !== 'linux';
+    const canHide = () => Boolean(tray) && platform !== 'linux';
     window.on('close', event => {
-        if (!closing && settings.minimizeToTray && canHide()) {
+        if (closing || !settings.minimizeToTray) return;
+        if (platform === 'linux') {
+            event.preventDefault();
+            window.minimize();
+        } else if (canHide()) {
             event.preventDefault();
             window.hide();
         }
@@ -396,6 +480,8 @@ export async function createDesktopHost(electron, createEngine, {offline = false
         if (closing) return;
         closing = true;
         clearTimeout(deadline);
+        clearTimeout(reconnectTimer);
+        clearTimeout(stableTimer);
         login.dispose();
         cancelLoginCli();
         updates.dispose();
@@ -422,7 +508,13 @@ export async function createDesktopHost(electron, createEngine, {offline = false
         await dispose();
         throw error;
     }
-    if (!hidden && !(process.argv.includes('--minimized') && canHide())) show();
+    const minimized = process.argv.includes('--minimized');
+    if (!hidden && minimized && platform === 'linux') {
+        window.showInactive();
+        window.minimize();
+    } else if (!hidden && !(minimized && canHide())) {
+        show();
+    }
     updates.start();
     const ready = engine.initialize().then(async snapshot => {
         if (closing) return false;
@@ -431,13 +523,14 @@ export async function createDesktopHost(electron, createEngine, {offline = false
         updates.setPrerelease(settings.allowPrerelease);
         refreshTray(snapshot || await engine.status());
         return true;
-    }).catch(async () => {
-        if (!closing) {
-            await diagnostics.record('startup_failed');
-            dialog.showErrorBox(t('desktopNativeBootTitle'), t('desktopNativeBootError'));
-            await dispose().catch(() => diagnostics.record('shutdown_failed'));
-            app.exit(1);
-        }
+    }).catch(async error => {
+        if (closing) return false;
+        engineFailed = true;
+        await diagnostics.record('startup_failed', error?.code);
+        if (closing) return false;
+        const unavailable = {state: 'unavailable', pairs: []};
+        broadcast({...unavailable, updates: updates.snapshot()});
+        refreshTray(unavailable);
         return false;
     });
     return {window, engine, updates, openCloud, dispose, serve, ready};

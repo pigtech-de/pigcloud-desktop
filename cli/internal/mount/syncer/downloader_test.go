@@ -268,6 +268,9 @@ func TestWalkAndSyncClearsFailureOnMatchingLocalCopy(t *testing.T) {
 	node := vfs.NewFileNode("doc.txt", "doc.txt", int64(len(body)), time.Now(), nil)
 	node.ID = id
 	d.recordDownloadFailure(node, errors.New("connection reset"))
+	d.fetchFile = func(context.Context, string) ([]byte, *api.DownloadResult, error) {
+		return []byte(body), &api.DownloadResult{}, nil
+	}
 
 	var downloaded, skipped int64
 	var wg sync.WaitGroup
@@ -276,8 +279,8 @@ func TestWalkAndSyncClearsFailureOnMatchingLocalCopy(t *testing.T) {
 	}
 	wg.Wait()
 
-	if skipped != 1 {
-		t.Fatalf("skipped = %d, want 1 (local copy matches)", skipped)
+	if inode, _ := db.GetInode(id); inode.SyncStatus != cache.StatusSynced {
+		t.Fatalf("matching local copy did not settle as synced: %+v", inode)
 	}
 	if f, _ := db.GetSyncFailure(id, cache.FailureDownload); f != nil {
 		t.Errorf("initial sync accepted the local copy but kept the failure: %+v", f)

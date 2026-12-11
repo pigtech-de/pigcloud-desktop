@@ -308,16 +308,26 @@ func TestTeeSigningRepinRejectsTheAttestationAlreadyPinned(t *testing.T) {
 	withIsolatedPinStore(t)
 	ed, ml := servedPair(t)
 	recordTeeSigningPk(ed, ml)
-	offer := offerFor(t, ed, ml)
+	if err := RepinTeeSigningPk(offerFor(t, ed, ml)); err == nil {
+		t.Fatal("the same key with no recorded posture reported a change; nothing consumes the posture")
+	}
+	if label := PinnedTeeAttestationLabel(); label != "" {
+		t.Fatalf("the refused repin recorded posture %q", label)
+	}
+	newEd, newMl := servedPair(t)
+	offer := offerFor(t, newEd, newMl)
 	if err := RepinTeeSigningPk(offer); err != nil {
-		t.Fatalf("the same key with an unrecorded posture is still a change: %v", err)
+		t.Fatalf("a new key refused: %v", err)
 	}
 	if err := RepinTeeSigningPk(offer); err == nil {
 		t.Fatal("repinning the attestation already pinned reported a change")
 	}
+	if err := RepinTeeSigningPk(offerFor(t, newEd, newMl)); err != nil {
+		t.Fatalf("the same key with a different recorded posture is still a change: %v", err)
+	}
 	_, retired := TeeSigningPins()
-	if len(retired) != 0 {
-		t.Fatalf("a no-op repin retired %+v", retired)
+	if len(retired) != 1 || retired[0].Ed25519 != ed {
+		t.Fatalf("retired = %+v, want only the first key", retired)
 	}
 }
 
@@ -373,7 +383,6 @@ func TestTeeSigningOfferRefusesAGarbageServedKey(t *testing.T) {
 func TestTeeSigningRepinAlsoMovesTheSealingPosture(t *testing.T) {
 	withIsolatedPinStore(t)
 	forgetAttestedSigningPk(t)
-	t.Cleanup(func() { defaultSession.teeEnclaveKeySet = nil })
 	first := rebuiltEnclave(t)
 	var answer atomic.Pointer[signingAnswer]
 	answer.Store(&first)
@@ -381,9 +390,6 @@ func TestTeeSigningRepinAlsoMovesTheSealingPosture(t *testing.T) {
 
 	if err := accept(t, first.ed, first.ml); err != nil {
 		t.Fatalf("first contact refused: %v", err)
-	}
-	if fetchFresh() == nil {
-		t.Fatalf("the first upload was refused: %v", TeeEnclaveKeyRefusal())
 	}
 
 	rebuilt := rebuiltEnclave(t)
@@ -396,42 +402,14 @@ func TestTeeSigningRepinAlsoMovesTheSealingPosture(t *testing.T) {
 		t.Fatalf("repin refused: %v", err)
 	}
 
-	if fetchFresh() == nil {
-		t.Fatalf("after the repin the upload path still refuses: %v", TeeEnclaveKeyRefusal())
+	if p := mustPinnedPosture(t); p == nil || p.SealingPk != rebuilt.sealX || p.SealingPkKyber != rebuilt.sealKyber {
+		t.Fatalf("the repin left the posture behind: %+v", p)
 	}
 	if err := accept(t, rebuilt.ed, rebuilt.ml); err != nil {
 		t.Fatalf("after the repin the new signing key was refused: %v", err)
 	}
 	if err := accept(t, first.ed, first.ml); err != nil {
 		t.Fatalf("the retired signing key was refused after the repin: %v", err)
-	}
-}
-
-func TestTeeAttestationPostureErrorNamesTheRepinVerb(t *testing.T) {
-	withIsolatedPinStore(t)
-	t.Cleanup(func() { defaultSession.teeEnclaveKeySet = nil })
-	first := rebuiltEnclave(t)
-	var answer atomic.Pointer[signingAnswer]
-	answer.Store(&first)
-	serveSigningKeys(t, &answer)
-	if fetchFresh() == nil {
-		t.Fatalf("first contact refused: %v", TeeEnclaveKeyRefusal())
-	}
-
-	rebuilt := rebuiltEnclave(t)
-	answer.Store(&rebuilt)
-	if fetchFresh() != nil {
-		t.Fatal("a moved sealing key was accepted without a repin")
-	}
-	err := TeeEnclaveKeyRefusal()
-	if err == nil || !strings.Contains(err.Error(), "tee_enclave_pk_changed") {
-		t.Fatalf("refusal = %v, want tee_enclave_pk_changed", err)
-	}
-	if !strings.Contains(err.Error(), "pc te repin") {
-		t.Fatalf("refusal = %v, want it to name the repin verb before the sidecar", err)
-	}
-	if !strings.Contains(err.Error(), "drops every retired signing key") {
-		t.Fatalf("refusal = %v, want it to say what deleting the sidecar costs", err)
 	}
 }
 

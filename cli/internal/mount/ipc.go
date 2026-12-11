@@ -75,6 +75,24 @@ type DaemonResponse struct {
 	WatcherDegraded     bool   `json:"watcher_degraded,omitempty"`
 	WatcherError        string `json:"watcher_error,omitempty"`
 	MassDeleteHeld      int    `json:"mass_delete_held,omitempty"`
+	RootLost            bool   `json:"root_lost,omitempty"`
+	AuthRefused         bool   `json:"auth_refused,omitempty"`
+	HoldError           bool   `json:"hold_error,omitempty"`
+	StatusVersion     int    `json:"status_version,omitempty"`
+	UploadsInFlight   int    `json:"uploads_in_flight,omitempty"`
+	UploadsWaiting    int    `json:"uploads_waiting,omitempty"`
+	DownloadsPending  int    `json:"downloads_pending,omitempty"`
+	DownloadsInFlight int    `json:"downloads_in_flight,omitempty"`
+	Conflicts         int    `json:"conflicts,omitempty"`
+	ConflictsQueued   int    `json:"conflicts_queued,omitempty"`
+	Refused           int    `json:"refused,omitempty"`
+	RemoteSkipped     int    `json:"remote_skipped,omitempty"`
+	InitialSync       bool   `json:"initial_sync,omitempty"`
+	OfflineReason     string `json:"offline_reason,omitempty"`
+	LastSyncedAt      int64  `json:"last_synced_at,omitempty"`
+	BatchDone         int    `json:"batch_done,omitempty"`
+	BatchTotal        int    `json:"batch_total,omitempty"`
+	BatchBytesLeft    int64  `json:"batch_bytes_left,omitempty"`
 
 	Files    []FileEntry     `json:"files,omitempty"`
 	Activity []ActivityEvent `json:"activity,omitempty"`
@@ -138,6 +156,10 @@ func SendRetry(info *MountInfo, path string) (*DaemonResponse, error) {
 
 func SendRelease(info *MountInfo, choice string) (*DaemonResponse, error) {
 	return sendRequest(DaemonRequest{Token: info.Token, Action: "release", Choice: choice}, info)
+}
+
+func SendConfirm(info *MountInfo) (*DaemonResponse, error) {
+	return sendRequest(DaemonRequest{Token: info.Token, Action: "confirm"}, info)
 }
 
 func SendResolve(info *MountInfo, path, choice string) (*DaemonResponse, error) {

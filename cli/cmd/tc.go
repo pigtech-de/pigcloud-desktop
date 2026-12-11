@@ -90,15 +90,6 @@ func runTouch(name, targetDir string) {
 	resolvedPath := cmdutil.ResolvePath(targetDir)
 
 	pubKey := cmdutil.GetPublicKey(ExitWithError)
-	teeKeys := e2ee.FetchTeeEnclaveKeySet(ctx)
-	if teeKeys == nil && !e2ee.TeeScannerDisabledByServer() {
-		if refusal := e2ee.TeeEnclaveKeyRefusal(); refusal != nil {
-			output.PrintError("Security scanner refused: " + refusal.Error())
-		} else {
-			output.PrintError("Security scanner is not reachable. Please try again shortly.")
-		}
-		ExitWithError()
-	}
 	dataKey, err := crypto.GenerateDataKey()
 	if err != nil {
 		output.PrintError("Failed to generate data key: " + err.Error())
@@ -142,16 +133,6 @@ func runTouch(name, targetDir string) {
 		ExitWithError()
 	}
 
-	teeSealedB64 := ""
-	if teeKeys != nil {
-		teeSealed, err := crypto.SealDataKey(dataKey, teeKeys)
-		if err != nil {
-			output.PrintError("Failed to seal data key to the scanner: " + err.Error())
-			ExitWithError()
-		}
-		teeSealedB64 = base64.StdEncoding.EncodeToString(teeSealed)
-	}
-
 	metaJSON, err := meta.WireJSON()
 	if err != nil {
 		output.PrintError("Failed to encode metadata: " + err.Error())
@@ -166,7 +147,6 @@ func runTouch(name, targetDir string) {
 		"content":            base64.StdEncoding.EncodeToString(encryptedBytes),
 		"sealed_key":         base64.StdEncoding.EncodeToString(sealedKey),
 		"encryption_meta":    base64.StdEncoding.EncodeToString(metaJSON),
-		"tee_sealed_key":     teeSealedB64,
 		"signature_ed25519":  sigEd,
 		"signature_mldsa":    sigMl,
 		"signing_pk_ed25519": pkEd,

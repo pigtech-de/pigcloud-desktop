@@ -397,9 +397,12 @@ func decryptChatMessage(msg api.ChatMessage, priv *crypto.PrivateKeySet, current
 		return "[empty]"
 	}
 
-	sealedKeyB64 := msg.SenderSealedKey
-	if msg.SenderID != currentUserID {
-		sealedKeyB64 = msg.RecipientSealedKey
+	sealedKeyB64 := msg.SealedKey
+	if sealedKeyB64 == "" {
+		sealedKeyB64 = msg.SenderSealedKey
+		if msg.SenderID != currentUserID {
+			sealedKeyB64 = msg.RecipientSealedKey
+		}
 	}
 
 	sealedKeyBytes, err := base64.StdEncoding.DecodeString(sealedKeyB64)

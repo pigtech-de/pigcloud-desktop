@@ -55,7 +55,13 @@ func GenerateRecoveryKey() ([]byte, error) {
 	return key, nil
 }
 
+const RecoveryViewAD = "pigcloud-recovery-view-v2"
+
 func EncryptWithKey(plaintext []byte, key []byte) ([]byte, []byte, error) {
+	return EncryptWithKeyAD(plaintext, key, nil)
+}
+
+func EncryptWithKeyAD(plaintext, key, ad []byte) ([]byte, []byte, error) {
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create AEAD: %w", err)
@@ -64,11 +70,15 @@ func EncryptWithKey(plaintext []byte, key []byte) ([]byte, []byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, nil, fmt.Errorf("failed to generate nonce: %w", err)
 	}
-	ciphertext := aead.Seal(nil, nonce, plaintext, nil)
+	ciphertext := aead.Seal(nil, nonce, plaintext, ad)
 	return ciphertext, nonce, nil
 }
 
 func DecryptWithKey(ciphertext []byte, nonce []byte, key []byte) ([]byte, error) {
+	return DecryptWithKeyAD(ciphertext, nonce, key, nil)
+}
+
+func DecryptWithKeyAD(ciphertext, nonce, key, ad []byte) ([]byte, error) {
 	if len(nonce) != NonceSize {
 		return nil, fmt.Errorf("nonce must be %d bytes, got %d", NonceSize, len(nonce))
 	}
@@ -76,7 +86,7 @@ func DecryptWithKey(ciphertext []byte, nonce []byte, key []byte) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create AEAD: %w", err)
 	}
-	plaintext, err := aead.Open(nil, nonce, ciphertext, nil)
+	plaintext, err := aead.Open(nil, nonce, ciphertext, ad)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt: %w", err)
 	}

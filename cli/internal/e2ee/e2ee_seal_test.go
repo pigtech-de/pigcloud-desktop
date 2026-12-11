@@ -6,12 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 
 	"pigcloud/internal/api"
@@ -346,153 +347,54 @@ func TestResolveAndBaseNameStripsLeadingSlash(t *testing.T) {
 	}
 }
 
-type teeServer struct {
-	mu    sync.Mutex
-	build func(*api.TeeAttestationResponse)
-}
-
-func newTeeServer(t *testing.T) *teeServer {
+func serveNoScanner(t *testing.T) *atomic.Int32 {
 	t.Helper()
-	fastAttestationRetries(t)
-	s := &teeServer{}
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		build := s.build
-		s.mu.Unlock()
-		var resp api.TeeAttestationResponse
-		if build != nil {
-			build(&resp)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(&resp)
+		hits.Add(1)
+		http.NotFound(w, r)
 	}))
 	t.Cleanup(srv.Close)
 	config.Get().Endpoint = srv.URL
-	return s
+	return &hits
 }
 
-func (s *teeServer) set(build func(*api.TeeAttestationResponse)) {
-	s.mu.Lock()
-	s.build = build
-	s.mu.Unlock()
-}
-
-func servedScanner(pub *crypto.PublicKeySet) func(*api.TeeAttestationResponse) {
-	return func(r *api.TeeAttestationResponse) {
-		r.Success = true
-		r.Enabled = true
-		r.Available = true
-		r.Attestation.EnclavePublicKey = b64(pub.X25519[:])
-		r.Attestation.EnclavePublicKeyKyber = b64(pub.Kyber)
-	}
-}
-
-func TestFetchTeeEnclaveKeySetAttestationGate(t *testing.T) {
-	enclavePub, _, err := crypto.GenerateHybridKeyPair()
-	if err != nil {
-		t.Fatalf("enclave keygen: %v", err)
-	}
-
-	cases := []struct {
-		name       string
-		mutate     func(*api.TeeAttestationResponse)
-		wantKeySet bool
-	}{
-		{"well-formed keys", nil, true},
-		{"scanner unavailable", func(r *api.TeeAttestationResponse) { r.Available = false }, false},
-		{"request unsuccessful", func(r *api.TeeAttestationResponse) { r.Success = false }, false},
-		{"x25519 one byte short", func(r *api.TeeAttestationResponse) {
-			r.Attestation.EnclavePublicKey = b64(make([]byte, 31))
-		}, false},
-		{"x25519 not base64", func(r *api.TeeAttestationResponse) {
-			r.Attestation.EnclavePublicKey = "!!!not base64!!!"
-		}, false},
-		{"kyber one byte short", func(r *api.TeeAttestationResponse) {
-			r.Attestation.EnclavePublicKeyKyber = b64(make([]byte, crypto.KyberPublicKeySize-1))
-		}, false},
-		{"kyber absent", func(r *api.TeeAttestationResponse) {
-			r.Attestation.EnclavePublicKeyKyber = ""
-		}, false},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			isolateKeyEnv(t)
-			srv := newTeeServer(t)
-			srv.set(func(r *api.TeeAttestationResponse) {
-				servedScanner(enclavePub)(r)
-				if tc.mutate != nil {
-					tc.mutate(r)
-				}
-			})
-
-			got := FetchTeeEnclaveKeySet(context.Background())
-			if tc.wantKeySet {
-				if got == nil {
-					t.Fatal("a key set the CLI should accept was refused")
-				}
-				if got.X25519 != enclavePub.X25519 || !bytes.Equal(got.Kyber, enclavePub.Kyber) {
-					t.Fatal("accepted key set does not match what the server served")
-				}
-				return
-			}
-			if got != nil {
-				t.Fatal("an untrusted or malformed attestation yielded a sealing target")
-			}
-			if defaultSession.teeEnclaveKeySet != nil {
-				t.Fatal("a refused attestation was cached")
-			}
-		})
-	}
-}
-
-func TestFetchTeeEnclaveKeySetDoesNotCacheFailures(t *testing.T) {
+func TestEncryptForUploadCancelledLeavesNoCiphertext(t *testing.T) {
 	isolateKeyEnv(t)
-	enclavePub, _, err := crypto.GenerateHybridKeyPair()
-	if err != nil {
-		t.Fatalf("enclave keygen: %v", err)
-	}
-	srv := newTeeServer(t)
+	tmpDir := t.TempDir()
+	workDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMP", tmpDir)
 
-	srv.set(func(r *api.TeeAttestationResponse) {
-		servedScanner(enclavePub)(r)
-		r.Available = false
-	})
-	if got := FetchTeeEnclaveKeySet(context.Background()); got != nil {
-		t.Fatal("an unavailable scanner yielded a sealing target")
-	}
+	unlockFixture(t)
+	serveNoScanner(t)
 
-	srv.set(servedScanner(enclavePub))
-	got := FetchTeeEnclaveKeySet(context.Background())
-	if got == nil {
-		t.Fatal("a transient attestation failure was cached and bricked later uploads")
+	localPath := filepath.Join(workDir, "payload.bin")
+	if err := os.WriteFile(localPath, randKey(t, 2*1024+3), 0600); err != nil {
+		t.Fatalf("write source: %v", err)
 	}
-	if got.X25519 != enclavePub.X25519 {
-		t.Fatal("recovered key set does not match the served one")
-	}
-}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 
-func TestFetchTeeEnclaveKeySetCachesSuccess(t *testing.T) {
-	isolateKeyEnv(t)
-	enclavePub, _, err := crypto.GenerateHybridKeyPair()
-	if err != nil {
-		t.Fatalf("enclave keygen: %v", err)
+	artifacts, err := EncryptForUpload(ctx, localPath)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EncryptForUpload on a cancelled context = %v, want context.Canceled", err)
 	}
-	srv := newTeeServer(t)
-	srv.set(servedScanner(enclavePub))
-
-	first := FetchTeeEnclaveKeySet(context.Background())
-	if first == nil {
-		t.Fatal("a trusted attestation was refused")
+	if artifacts != nil {
+		t.Fatalf("a refused encrypt returned artifacts %+v", artifacts)
 	}
-
-	srv.set(func(r *api.TeeAttestationResponse) { r.Success = false })
-	second := FetchTeeEnclaveKeySet(context.Background())
-	if second == nil {
-		t.Fatal("a cached key set was dropped after one bad response")
-	}
-	if second.X25519 != enclavePub.X25519 {
-		t.Fatal("cached key set changed identity")
+	for _, dir := range []string{tmpDir, defaultSession.StagingDir()} {
+		if dir == "" {
+			continue
+		}
+		left, globErr := filepath.Glob(filepath.Join(dir, "pigcloud-e2ee-*"))
+		if globErr != nil {
+			t.Fatalf("glob %s: %v", dir, globErr)
+		}
+		if len(left) != 0 {
+			t.Fatalf("a refused encrypt left ciphertext behind: %v", left)
+		}
 	}
 }
 
@@ -505,12 +407,7 @@ func TestHandleE2EEUploadProducesRecoverableCiphertext(t *testing.T) {
 	t.Setenv("TMP", tmpDir)
 
 	f := unlockFixture(t)
-	enclavePub, enclavePriv, err := crypto.GenerateHybridKeyPair()
-	if err != nil {
-		t.Fatalf("enclave keygen: %v", err)
-	}
-	srv := newTeeServer(t)
-	srv.set(servedScanner(enclavePub))
+	hits := serveNoScanner(t)
 
 	plaintext := randKey(t, 3*1024+7)
 	localPath := filepath.Join(workDir, "payload.bin")
@@ -518,13 +415,16 @@ func TestHandleE2EEUploadProducesRecoverableCiphertext(t *testing.T) {
 		t.Fatalf("write source: %v", err)
 	}
 
-	encPath, sealedB64, metaB64, teeSealedB64, hmacHex := handleE2EEUpload(localPath, func() {
+	encPath, sealedB64, metaB64, hmacHex := handleE2EEUpload(localPath, func() {
 		t.Fatal("upload path signalled failure")
 	})
 	if encPath == "" {
 		t.Fatal("upload produced no ciphertext path")
 	}
 	t.Cleanup(func() { os.Remove(encPath) })
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("sealing an upload made %d server requests; it must not ask the scanner for anything", n)
+	}
 
 	sealed, err := decodeB64Required(sealedB64, "sealed_key")
 	if err != nil {
@@ -536,18 +436,6 @@ func TestHandleE2EEUploadProducesRecoverableCiphertext(t *testing.T) {
 	}
 	if len(dataKey) != crypto.KeySize {
 		t.Fatalf("data key is %d bytes, want %d", len(dataKey), crypto.KeySize)
-	}
-
-	teeSealed, err := decodeB64Required(teeSealedB64, "tee_sealed_key")
-	if err != nil {
-		t.Fatalf("tee sealed key: %v", err)
-	}
-	teeDataKey, err := crypto.UnsealDataKey(teeSealed, enclavePriv)
-	if err != nil {
-		t.Fatalf("enclave cannot unseal its handoff key: %v", err)
-	}
-	if !bytes.Equal(dataKey, teeDataKey) {
-		t.Fatal("the enclave was handed a different key than the owner; the scan would run on garbage")
 	}
 
 	metaJSON, err := decodeB64Required(metaB64, "enc_meta")
@@ -583,71 +471,6 @@ func TestHandleE2EEUploadProducesRecoverableCiphertext(t *testing.T) {
 	stranger := newKeyFixture(t)
 	if _, err := crypto.UnsealDataKey(sealed, stranger.priv); err == nil {
 		t.Fatal("the uploaded data key opened with an unrelated private key")
-	}
-}
-
-func TestHandleE2EEUploadRefusesAndCleansUpWhenEnclaveUntrusted(t *testing.T) {
-	cases := []struct {
-		name   string
-		mutate func(*api.TeeAttestationResponse)
-	}{
-		{"scanner unavailable", func(r *api.TeeAttestationResponse) { r.Available = false }},
-		{"enclave key malformed", func(r *api.TeeAttestationResponse) {
-			r.Attestation.EnclavePublicKeyKyber = b64(make([]byte, 8))
-		}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			isolateKeyEnv(t)
-			tmpDir := t.TempDir()
-			workDir := t.TempDir()
-			t.Setenv("TMPDIR", tmpDir)
-			t.Setenv("TEMP", tmpDir)
-			t.Setenv("TMP", tmpDir)
-
-			unlockFixture(t)
-			enclavePub, _, err := crypto.GenerateHybridKeyPair()
-			if err != nil {
-				t.Fatalf("enclave keygen: %v", err)
-			}
-			srv := newTeeServer(t)
-			srv.set(func(r *api.TeeAttestationResponse) {
-				servedScanner(enclavePub)(r)
-				tc.mutate(r)
-			})
-
-			localPath := filepath.Join(workDir, "payload.bin")
-			if err := os.WriteFile(localPath, randKey(t, 2048), 0600); err != nil {
-				t.Fatalf("write source: %v", err)
-			}
-
-			exits := 0
-			encPath, sealedB64, metaB64, teeSealedB64, hmacHex := handleE2EEUpload(localPath, func() { exits++ })
-
-			if exits == 0 {
-				t.Fatal("upload never signalled failure to the caller")
-			}
-			for _, field := range []struct{ name, value string }{
-				{"encryptedPath", encPath},
-				{"sealedKey", sealedB64},
-				{"encMeta", metaB64},
-				{"teeSealedKey", teeSealedB64},
-				{"plaintextHmac", hmacHex},
-			} {
-				if field.value != "" {
-					t.Errorf("refused upload still returned %s = %q", field.name, field.value)
-				}
-			}
-
-			leftovers, err := filepath.Glob(filepath.Join(tmpDir, "pigcloud-e2ee-*"))
-			if err != nil {
-				t.Fatalf("glob: %v", err)
-			}
-			if len(leftovers) != 0 {
-				t.Errorf("refused upload left ciphertext behind: %v", leftovers)
-			}
-		})
 	}
 }
 
@@ -738,51 +561,5 @@ func TestSignEncryptedFileWithoutSigningKeysReturnsNothing(t *testing.T) {
 		if field.value != "" {
 			t.Errorf("keyless signing returned %s = %q; a partial signature set would upload unverifiable", field.name, field.value)
 		}
-	}
-}
-
-func TestTeeScannerDisabledByServerOnlyOnAnExplicitAnswer(t *testing.T) {
-	enclavePub, _, err := crypto.GenerateHybridKeyPair()
-	if err != nil {
-		t.Fatalf("enclave keygen: %v", err)
-	}
-
-	cases := []struct {
-		name         string
-		mutate       func(*api.TeeAttestationResponse)
-		wantDisabled bool
-	}{
-		{"scanner switched off", func(r *api.TeeAttestationResponse) {
-			r.Enabled = false
-			r.Available = false
-		}, true},
-		{"enabled and serving", nil, false},
-		{"enabled but unreachable", func(r *api.TeeAttestationResponse) {
-			r.Available = false
-		}, false},
-		{"probe itself failed", func(r *api.TeeAttestationResponse) {
-			r.Success = false
-			r.Enabled = false
-		}, false},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			isolateKeyEnv(t)
-			defaultSession.teeScannerDisabledByServer = false
-			srv := newTeeServer(t)
-			srv.set(func(r *api.TeeAttestationResponse) {
-				servedScanner(enclavePub)(r)
-				r.Enabled = true
-				if tc.mutate != nil {
-					tc.mutate(r)
-				}
-			})
-
-			FetchTeeEnclaveKeySet(context.Background())
-			if got := TeeScannerDisabledByServer(); got != tc.wantDisabled {
-				t.Fatalf("disabled verdict = %v, want %v", got, tc.wantDisabled)
-			}
-		})
 	}
 }

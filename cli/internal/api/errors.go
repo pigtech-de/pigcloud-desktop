@@ -15,9 +15,6 @@ const (
 	UploadCodeDuplicate        = "duplicate"
 	UploadCodeInvalidUploadDir = "invalid_upload_dir"
 	UploadCodeRateLimited      = "rate_limited"
-	UploadCodeScanPending      = "scan_pending"
-	UploadCodeScannerBusy      = "scanner_busy"
-	UploadCodeScannerKeyStale  = "scanner_key_stale"
 )
 
 type ErrorKind int
@@ -56,6 +53,11 @@ func IsTransient(err error) bool {
 func IsPermanent(err error) bool {
 	var reqErr *RequestError
 	return errors.As(err, &reqErr) && reqErr.Kind == KindPermanent
+}
+
+func IsAuthFailure(err error) bool {
+	var reqErr *RequestError
+	return errors.As(err, &reqErr) && reqErr.StatusCode == http.StatusUnauthorized
 }
 
 func RetryAfterHint(err error) time.Duration {

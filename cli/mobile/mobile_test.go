@@ -194,15 +194,10 @@ func TestSelfTestRunsTheEmbeddedVectors(t *testing.T) {
 	}
 }
 
-func scannerOffServer(t *testing.T) {
+func refusingServer(t *testing.T) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if answersIn(w, r) {
-			return
-		}
-		if r.URL.Query().Get("action") == "tee-attestation" {
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"success":true,"enabled":false,"available":false}`)
 			return
 		}
 		w.WriteHeader(http.StatusBadGateway)
@@ -216,7 +211,7 @@ func TestAFailedUploadHandsBackAResumableCursor(t *testing.T) {
 	if err := s.Unlock(newKeyBlob(t, "correct horse battery staple")); err != nil {
 		t.Fatalf("Unlock: %v", err)
 	}
-	scannerOffServer(t)
+	refusingServer(t)
 
 	local := filepath.Join(dir, "capture.bin")
 	if err := os.WriteFile(local, []byte("pretend this is a 4K clip"), 0o600); err != nil {
@@ -297,10 +292,6 @@ func TestASpentScanBudgetHandsTheHostTheServersWait(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Query().Get("action") == "tee-attestation" {
-			fmt.Fprint(w, `{"success":true,"enabled":false,"available":false}`)
-			return
-		}
 		w.Header().Set("Retry-After", "3000")
 		w.WriteHeader(http.StatusTooManyRequests)
 		fmt.Fprint(w, `{"success":false,"errorCode":"rate_limited","errorClass":"rate_limited","retryAfter":3000,"bucket":"tee_scan","message":"Hourly upload limit reached."}`)

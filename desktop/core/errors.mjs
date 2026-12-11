@@ -9,6 +9,7 @@ const MESSAGES = Object.freeze({
     loginCancelled: 'PigCloud CLI sign-in was cancelled.',
     loginTimeout: 'PigCloud CLI sign-in expired. Start it again.',
     overlappingPairs: 'Sync folders cannot be inside each other, on this computer or in the cloud.',
+    otherAccountFolder: 'This folder, or a folder inside or around it, is already synced by another account on this computer.',
     moveRequired:'This remote already has a sync folder. Move it with pc mn mv before choosing a different folder.',
     locked: 'Unlock your PigCloud account to start sync.',
     unlockFailed: 'The account could not be unlocked.',
@@ -16,11 +17,14 @@ const MESSAGES = Object.freeze({
     cliTimeout: 'The PigCloud CLI command timed out.',
     cliOutputLimit: 'The PigCloud CLI response exceeded its size limit.',
     unavailable: 'The sync daemon could not be reached.',
+    mountPointInUse: 'This folder on this computer is already used to sync a different cloud folder. Stop that sync first or choose another folder.',
+    daemonNotReady: 'Sync could not start. Try again; if it keeps failing, open the sync log.',
     daemonFailed: 'The sync daemon refused the request.',
     invalidResponse: 'The sync daemon returned an invalid response.',
     identityMismatch: 'A different mapping or account owns this mount.',
     saveFailed: 'Settings could not be saved. Your previous settings remain active.',
     configUnreadable: 'Sync settings could not be read. Repair the settings file before saving.',
+    pairsSkipped: 'Some saved sync folders could not be read, so they are not shown. They stay in the settings file until you fix or remove them there.',
     shutdown: 'The desktop controller is shutting down.',
 });
 
